@@ -17,6 +17,10 @@ libk_archive := $(BINARY_DIR)/libk.a
 # libk.a sees only its own headers, never the sysroot (common.mk)
 LIBK_CPPFLAGS := -Iinclude $(FREESTANDING_CPPFLAGS)
 
+# GCC turns a loop that looks like strlen or memset into a call to it: inside libk, to
+# itself. strlen became recursive that way, 16 bytes of kernel stack per character
+CFLAGS += -fno-tree-loop-distribute-patterns
+
 ###########################################
 
 .PHONY: all
