@@ -33,6 +33,7 @@
 #include "selftest/guard.h"
 #include "selftest/hashtable.h"
 #include "selftest/kernel_args.h"
+#include "selftest/libk.h"
 #include "selftest/mm.h"
 #include "selftest/partition.h"
 #include "selftest/scheduler.h"
@@ -55,6 +56,7 @@ static void selftests_run(block_device_t *root_device)
     hashtable_selftest();
     mm_selftest();
     scheduler_selftest();
+    libk_selftest(); // after the scheduler one: it runs in a thread
     console_selftest();
     user_selftest();
     vfs_selftest(root_device);
