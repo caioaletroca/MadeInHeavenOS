@@ -1249,6 +1249,14 @@ session 12 (the shell, pid 12, is its leader)
   So each command init starts, the shell or the test runner, leads a session of its own. It is
   fork and exec, not spawn, since both calls belong in the child; a failed exec exits with 127,
   which `run_respawn` counts as a crash.
+- **`sh -c [--] string`** (D10g): `options_read` in `main.c` sets `sh.script`; the string is
+  the script, read by `command_read` one line at a time (its end is EOF), so `exit`, `$?` and
+  the final status work as for stdin. stdin is never read then (it is the commands'), and the
+  shell is never interactive with `-c`, even on a terminal (POSIX). mlibc's `popen` (`sh -c
+  command`) and `system` (`sh -c -- command`) run through it, and with them Lua's `io.popen`
+  and `os.execute`. Errors, status 2 as bash: `-c` without a string (`sh: -c: option requires
+  an argument`), another option (`sh: -z: invalid option`), a script file (`sh: f: script
+  files are not supported yet`). The words after the string ($0, $1...) are ignored.
 - **The shell:** only when interactive (POSIX: a script leaves groups alone). `terminal_setup` takes
   the foreground, catches `SIGINT` with an empty handler and no `SA_RESTART`, so `read` ends with
   `EINTR` and the prompt comes back with status 130, and ignores `SIGQUIT` and `SIGTTOU`. Each
@@ -3794,9 +3802,17 @@ sleep, semaphores, mutexes, reaper, input events + set 2 keyboard decoder.
           refusal (`EEXIST`, `ENOENT`, `ENOTDIR`, `ENAMETOOLONG`, `EROFS`); the 59 and 1023
           stay for e2fsck. busybox runs `ln -s`, then `cat` and `ls` through the link.
           Gate: 48 of 48 on both boots, e2fsck clean.
-        - Next: `-c` in our own shell for Lua's `io.popen` (`/bin/sh` stays ours, ash is
-          `busybox sh`). Applets beyond the cases may want more (`cp -p`
-          wants `fchmod`: the next `set_attributes` bit).
+        - `sh -c`, batch 7 (the user wrote the shell side; `/bin/sh` stays ours, ash is
+          `busybox sh`): `37cd51e` (see `sh -c` beside the shell's terminal notes). The
+          review caught `*sh->script == "\n"` (a pointer, never equal: the newline never
+          skipped, so a multi-line string looped forever). `324b833`: the shell test's
+          `dash_c_cases` (several lines, `--`, an empty string, stdin left for the
+          commands, the usage errors), `popen` both ways and `system`; Lua's case reads
+          through `io.popen` and checks `close` and `os.execute` statuses. Gate: 48 of 48
+          on both boots, e2fsck clean (one earlier run: the intermittent SIGILL in the debt
+          list).
+        - Next: applets beyond the cases may want more (`cp -p` wants `fchmod`: the next
+          `set_attributes` bit); otherwise threads, below.
     - Threads (`clone`, pthreads) when a port needs them (Python, Node.js), with real locks
       for what one thread per process covers today (fd table, address space, regions,
       `brk`); SMP last.
@@ -3963,8 +3979,12 @@ A stub `riscv64`/`qemu-virt` (or custom CPU) target implementing the contracts w
   toolchain gets a non-executable `.rodata`.
 - Stage 0's image (`randomdude/gcc-cross-x86_64-elf`) now needs meson 1.3 or newer for
   `make toolchain-headers`; not tried, its Debian may carry an older one.
-- Lua (D10f) without `io.popen` and `os.execute`: mlibc's `popen` and `system` run
-  `/bin/sh -c`, and our shell has no `-c` (busybox's `sh` would bring it, D10g).
+- Our shell's arguments: only `-c [--] string`; no `$0`/`$1`... (the words after the string
+  are ignored), no script files (`sh file` is refused), no `set` options (`-e`, `-x`, `-i`).
+- An intermittent SIGILL (2026-11-23, one live run of many): the ext2 test died with an
+  invalid opcode at `0x421eb4`, inside mlibc's `abstract_file::flush` in the middle of an
+  instruction (a corrupted code page or return address); the rerun passed. Being
+  investigated.
 - `ports/` downloads at build time (`wget` in the build container): a build with no network
   needs the tarball already in `build/downloads/`.
 - BusyBox (D10g) is patched around mlibc's `linux` option, which our port leaves off
