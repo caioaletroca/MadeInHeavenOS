@@ -102,7 +102,7 @@ Working x86-64 PC kernel with:
 - Console: US and ABNT2 keymaps with dead keys, line discipline, blocking `console_read()`
 - UTF-8 tty drawing CP437 glyphs on VGA text mode with a hardware cursor; `kprintf` is atomic per call
 - Kernel split into generic code, arch contracts and platform contracts, enforced by the build
-- Guard, hash table, MM, preemption, sync, console, user-mode, VFS, block, partition, ext2 and ELF self-tests and the user test programs
+- Guard, hash table, MM, preemption, sync, libk, console, user-mode, VFS, block, partition, ext2 and ELF self-tests and the user test programs
   passing in Bochs (stdin_interactive by hand); keyboard verified in Bochs and QEMU
 
 Latest commits:
@@ -701,7 +701,8 @@ tty_init → platform_boot_info_init → kernel_args_parse [root=, selftests, qu
 → console_open [/dev/console: init's fds 0-2] → ext2_init(root_device) [first other ext2 disk on /mnt]
 → selftests_run(root_device), only with selftests on the command line (GRUB's test entries):
   kernel_args_selftest → clock_selftest → guard_selftest → hashtable_selftest → mm_selftest
-  → scheduler_selftest [+ sync tests] → console_selftest → user_selftest → vfs_selftest(root_device)
+  → scheduler_selftest [+ sync tests] → libk_selftest → console_selftest → user_selftest
+  → vfs_selftest(root_device)
   → block_selftest → partition_selftest → ext2_selftest(root_device) → elf_selftest
 → init_start(init_args) [starts /sbin/init, waits; init exiting = panic; init halts via SYS_REBOOT]
 ```
@@ -2214,6 +2215,10 @@ block cache, on a miss ─▶ block_read(dev, sector, count, buf) ─range check
   even ones, every bucket empty at the end; `hash_64` below `2^bits` for 1–16 bits, the plain
   product at 64, 1024 consecutive keys 48–80 per bucket of 16; `list_move_after` from the back
   and the middle (both link directions), and of the first item (no change).
+- **libk self-test** (`selftest/libk.c`, after the scheduler one: it runs in a thread): the
+  `mem*`/`str*` functions on 512 bytes give the right answers and use at most 4 KiB of a
+  stack painted `0xA5` beforehand. A `strlen` that calls itself (it did
+  until `048e4b8`) uses 8328 bytes and panics the boot.
 
 ### Partitions (`driver/partition.c`, `include/driver/partition.h`)
 
@@ -3193,6 +3198,20 @@ IRQ1 → platform/pc/keyboard.c (set 2 decoder) → input_report_key(keycode, pr
 - `out_asm`/`in_asm` used `%b0`, forcing `%al`: `outw`/`outl` wrote one byte and `inw`/`inl` read
   one. Unnoticed while only `outb`/`inb` had callers; found when QEMU ignored the ACPI power off
   (`outw(0xB004, 0x2000)` wrote `0x00`). A plain `%0` takes the width from the operand.
+- libk's `strlen` was recursive (2026-11-24): GCC 16.2 at `-O2` turns a loop that measures a
+  string into a call to `strlen` (`-ftree-loop-distribute-patterns`, on because the kernel and
+  libk are not built `-ffreestanding`), so `strlen` called itself with 16 bytes of kernel
+  stack per character. The `ext2` test's 1023-character symlink target (`534a4ba`) took the
+  whole 16 KiB stack, and the page below it was overwritten. Whatever was there decided what
+  broke: the SIGILL in `abstract_file::flush` (2026-11-23), or a process's root page table, a
+  panic faulting inside itself and a reset. 7 of 24 live boots failed. Found from a RAM dump
+  of a triple fault (QEMU `-no-shutdown`, gdb stub); no dump of a SIGILL was taken, its frame
+  (one `strlen` level) matches. `048e4b8` builds libk with
+  `-fno-tree-loop-distribute-patterns`, `906d5c5` is the libk self-test: 30 of 30 live boots
+  passed after. Look for self-calls in `objdump -d` after a compiler upgrade.
+- `mm_selftest` activated an address space by hand in the boot thread, which has none: a switch
+  away and back put the kernel root under its `memcmp` (one panic on a loaded host; the cause
+  fits the code, it was not reproduced). IRQs are off around it now (`059b44f`).
 
 ## Recommended next steps
 
@@ -3809,8 +3828,10 @@ sleep, semaphores, mutexes, reaper, input events + set 2 keyboard decoder.
           `dash_c_cases` (several lines, `--`, an empty string, stdin left for the
           commands, the usage errors), `popen` both ways and `system`; Lua's case reads
           through `io.popen` and checks `close` and `os.execute` statuses. Gate: 48 of 48
-          on both boots, e2fsck clean (one earlier run: the intermittent SIGILL in the debt
-          list).
+          on both boots, e2fsck clean (one earlier run: the intermittent SIGILL, fixed below).
+        - Stability (2026-11-24): the SIGILL was libk's recursive `strlen` (the fixed bugs,
+          above): `048e4b8`, `906d5c5`, and `059b44f` for `mm_selftest`. Gate: 48 of 48 on
+          both boots, e2fsck clean; 30 of 30 live boots, five at a time.
         - Next: applets beyond the cases may want more (`cp -p` wants `fchmod`: the next
           `set_attributes` bit); otherwise threads, below.
     - Threads (`clone`, pthreads) when a port needs them (Python, Node.js), with real locks
@@ -3981,10 +4002,14 @@ A stub `riscv64`/`qemu-virt` (or custom CPU) target implementing the contracts w
   `make toolchain-headers`; not tried, its Debian may carry an older one.
 - Our shell's arguments: only `-c [--] string`; no `$0`/`$1`... (the words after the string
   are ignored), no script files (`sh file` is refused), no `set` options (`-e`, `-x`, `-i`).
-- An intermittent SIGILL (2026-11-23, one live run of many): the ext2 test died with an
-  invalid opcode at `0x421eb4`, inside mlibc's `abstract_file::flush` in the middle of an
-  instruction (a corrupted code page or return address); the rerun passed. Being
-  investigated.
+- Kernel stacks have no guard page (16 KiB `kmalloc` blocks): an overflow overwrites the page
+  below silently, as the recursive `strlen` did. Linux maps them with a guard page
+  (`VMAP_STACK`) and handles the double fault on its own stack (an IST entry).
+- `panic` can fault inside itself: with the kernel's mappings damaged it faulted again and
+  again until the machine reset, with nothing printed. It should notice it is already running
+  and halt.
+- Objects do not depend on the Makefiles or `common.mk`: a changed flag rebuilds nothing
+  (libk kept its old `strlen.o`), so its objects must be deleted by hand.
 - `ports/` downloads at build time (`wget` in the build container): a build with no network
   needs the tarball already in `build/downloads/`.
 - BusyBox (D10g) is patched around mlibc's `linux` option, which our port leaves off
