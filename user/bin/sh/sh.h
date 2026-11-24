@@ -31,6 +31,7 @@ typedef struct shell
     int status;           // exit status of the last command
     int running;          // flag indicating if the shell is running
     int interactive;      // stdin and stderr are terminals (POSIX): banner, prompt, history
+    const char *script;   // sh -c: what is left of the string to run; NULL: commands come from stdin
     pid_t group;          // the shell's own process group: the terminal comes back here
     line_editor_t editor; // the prompt's line editor, with the command history
     job_t jobs[JOBS_MAX]; // stopped pipelines kept at once

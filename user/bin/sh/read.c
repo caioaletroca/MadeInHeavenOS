@@ -219,6 +219,29 @@ static void prompt_make(char *prompt, size_t size)
 
 read_result_t command_read(shell_t *sh, command_t *cmd)
 {
+    // sh -c: the string is the script, one line at a time; its end is the script's end
+    if (sh->script != NULL)
+    {
+        if (*sh->script == '\0')
+            return READ_EOF;
+
+        size_t length = strcspn(sh->script, "\n");
+        const char *line = sh->script;
+        sh->script += length;
+        if (*sh->script == '\n')
+            sh->script++;
+
+        if (length >= COMMAND_MAX)
+        {
+            fprintf(stderr, "sh: line too long\n");
+            return READ_NOTHING;
+        }
+
+        memcpy(cmd->command, line, length);
+        cmd->command[length] = '\0';
+        return READ_COMMAND;
+    }
+
     if (sh->interactive)
     {
         char prompt[CWD_MAX + 16];

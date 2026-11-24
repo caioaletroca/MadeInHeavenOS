@@ -20,10 +20,54 @@ static void terminal_setup(shell_t *sh)
     signal(SIGTTOU, SIG_IGN);
 }
 
-int main(void)
+/**
+ * Reads the shell's arguments: sh [-c [--] string [name [argument...]]] (POSIX).
+ * The words after the string would be $0, $1, ...: not supported yet, so unused.
+ *
+ * @param sh The shell instance: script set for -c.
+ * @return 0, or 2 (a usage error, as bash and dash) after the message.
+ */
+static int options_read(shell_t *sh, int argc, char *argv[])
 {
-    shell_t sh = {.running = 1, .interactive = isatty(0) && isatty(2)};
+    if (argc < 2)
+        return 0;
+
+    if (argv[1][0] != '-')
+    {
+        fprintf(stderr, "sh: %s: script files are not supported yet\n", argv[1]);
+        return 2;
+    }
+    if (strcmp(argv[1], "-c") != 0)
+    {
+        fprintf(stderr, "sh: %s: invalid option\n", argv[1]);
+        return 2;
+    }
+
+    int next = 2;
+    if (next < argc && strcmp(argv[next], "--") == 0)
+        next++; // "--" ends the options: system() passes it
+
+    if (next >= argc)
+    {
+        fprintf(stderr, "sh: -c: option requires an argument\n");
+        return 2;
+    }
+
+    sh->script = argv[next];
+    return 0;
+}
+
+int main(int argc, char *argv[])
+{
+    shell_t sh = {.running = 1};
     command_t cmd;
+
+    int usage = options_read(&sh, argc, argv);
+    if (usage != 0)
+        return usage;
+
+    // -c runs a string, never someone typing: not interactive even on a terminal (POSIX)
+    sh.interactive = sh.script == NULL && isatty(0) && isatty(2);
 
     if (sh.interactive)
         terminal_setup(&sh);
