@@ -13,10 +13,8 @@ extern char **environ; // POSIX: the program declares it, no header has to
  * ("lua: (command line):LINE: assertion failed!") and exits with 1. What each
  * case reaches below Lua: mlibc's math, float printing and parsing, setjmp
  * and longjmp (Lua's errors), malloc and free through mmap (the collector),
- * the clock, files on the test disk.
- *
- * Not here yet: io.popen and os.execute, which run "/bin/sh -c" and our shell
- * has no -c.
+ * the clock, files on the test disk, and our shell through io.popen and
+ * os.execute ("/bin/sh -c").
  */
 
 #define LUA_PATH "/bin/lua"
@@ -104,6 +102,20 @@ static const lua_case_t cases[] = {
      "assert(ok == nil and type(message) == 'string' and code == 2)\n" // ENOENT
      "local root = os.getenv('TEST_ROOT')\n"
      "assert(root == 'disk' or root == 'initrd')\n",
+     0},
+    // Through "/bin/sh -c" (mlibc's popen and system); paths in full: the runner sets no PATH
+    {"io.popen and os.execute",
+     "local p = io.popen('/bin/echo from the shell | /bin/cat')\n"
+     "assert(p:read('a') == 'from the shell\\n')\n"
+     "assert(p:close() == true)\n"
+     "p = io.popen('exit 3')\n"
+     "assert(p:read('a') == '')\n"
+     "local ok, how, code = p:close()\n"
+     "assert(ok == nil and how == 'exit' and code == 3)\n"
+     "assert(os.execute() == true)\n" // a shell is there
+     "ok, how, code = os.execute('/usr/tests/hello')\n"
+     "assert(ok == nil and how == 'exit' and code == 42)\n"
+     "assert(os.execute('exit 0') == true)\n",
      0},
     // stderr goes to /dev/null for this one: the message is expected
     {"an uncaught error exits with 1", "error('expected')\n", 1},

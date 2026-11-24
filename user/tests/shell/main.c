@@ -16,6 +16,8 @@
  * flushed before the next command, so it stays in order with its programs'.
  * Then pipelines: `|` between programs, with cat and the shell itself as the
  * readers, and builtins, each stage in a forked copy of the shell.
+ * Then `sh -c string` (POSIX): the string is the script, stdin stays for its
+ * commands; and what runs on it, mlibc's popen and system.
  */
 
 #define PIPE_SIZE 4096 // the kernel's buffer: a script must fit, nobody reads it while it is written
@@ -124,6 +126,43 @@ static const shell_case_t cases[] = {
      "sh: nope: command not found\n", 0},
 };
 
+#define ARGS_MAX 6
+
+/*
+ * sh -c: the shell runs with args after "/bin/sh" and script on its stdin.
+ * Any stdin a case gives belongs to the commands, never to the shell.
+ */
+typedef struct dash_c_case
+{
+    const char *name;
+    const char *args[ARGS_MAX]; // after "/bin/sh", NULL-terminated
+    const char *script;         // stdin
+    const char *out;
+    const char *err;
+    int status;
+} dash_c_case_t;
+
+static const dash_c_case_t dash_c_cases[] = {
+    {"a command", {"-c", "echo hello"}, "", "hello\n", "", 0},
+    {"the last command's status", {"-c", "exit 3"}, "", "", "", 3},
+    {"a program's status", {"-c", "/usr/tests/hello"}, "", "", "", 42},
+    {"$? between its lines", {"-c", "/usr/tests/hello\necho $?"}, "", "42\n", "", 0},
+    {"several lines", {"-c", "echo one\necho two\nexit 4\necho never"}, "", "one\ntwo\n", "", 4},
+    {"a pipeline", {"-c", "echo piped | cat | cat"}, "", "piped\n", "", 0},
+    {"not found", {"-c", "nope"}, "", "", "sh: nope: command not found\n", 127},
+    // system() runs "sh -c -- command": "--" ends the options (POSIX)
+    {"-- before the string", {"-c", "--", "echo after dashes"}, "", "after dashes\n", "", 0},
+    {"an empty string", {"-c", ""}, "", "", "", 0},
+    // The shell never reads stdin: the script there stays unread, and a command gets it
+    {"stdin is not the script", {"-c", "echo string"}, "echo stdin\n", "string\n", "", 0},
+    {"stdin goes to the commands", {"-c", "cat"}, "for cat\n", "for cat\n", "", 0},
+    // POSIX: the words after the string are $0, $1, ...; no positional parameters yet, so unused
+    {"words after the string", {"-c", "echo x", "name", "one"}, "", "x\n", "", 0},
+    // bash's words; 2 is a usage error (bash, dash)
+    {"no string", {"-c"}, "", "", "sh: -c: option requires an argument\n", 2},
+    {"an unknown option", {"-z"}, "", "", "sh: -z: invalid option\n", 2},
+};
+
 static char *shell_environ[] = {"PATH=/bin", "GREETING=hello there", NULL};
 
 // Reads until EOF or size bytes; returns the count, or -1
@@ -143,14 +182,14 @@ static long read_all(int fd, char *data, size_t size)
 }
 
 /*
- * Runs /bin/sh on script. Fills out (out_size bytes, *out_length set) and err
+ * Runs /bin/sh with argv (NULL: no arguments) and script on its stdin. Fills out (out_size bytes, *out_length set) and err
  * (OUTPUT_MAX, '\0'-terminated) and *pid, and returns the exit status, or -1.
  * The script is written and its write end closed before the spawn: the shell
  * inherits every fd, and a write end it held would keep its stdin from ever
  * reaching EOF. stdout is read to EOF, then stderr, then the wait; stderr
  * stays below a pipe's size, so the shell never waits for room in it.
  */
-static int shell_run(const char *script, char *out, size_t out_size, long *out_length, char *err, pid_t *pid)
+static int shell_run(char *const argv[], const char *script, char *out, size_t out_size, long *out_length, char *err, pid_t *pid)
 {
     int input[2], output[2], errors[2];
     size_t length = strlen(script);
@@ -180,8 +219,8 @@ static int shell_run(const char *script, char *out, size_t out_size, long *out_l
     dup2(output[1], 1);
     dup2(errors[1], 2);
 
-    char *argv[] = {"/bin/sh", NULL};
-    int error = posix_spawn(pid, "/bin/sh", NULL, NULL, argv, shell_environ);
+    char *no_args[] = {"/bin/sh", NULL};
+    int error = posix_spawn(pid, "/bin/sh", NULL, NULL, argv != NULL ? argv : no_args, shell_environ);
 
     for (int fd = 0; fd < 3; fd++)
     {
@@ -234,19 +273,100 @@ static const char *expand(const char *want)
     return text;
 }
 
-static void test_case(const shell_case_t *c)
+// Runs the shell with argv on script and checks its outputs and status
+static void expect_run(const char *name, char *const argv[], const char *script, const char *want_out,
+                       const char *want_err, int want_status)
 {
     static char out[OUTPUT_MAX], err[OUTPUT_MAX];
     long length = 0;
     pid_t pid;
-    int status = shell_run(c->script, out, sizeof(out) - 1, &length, err, &pid);
+    int status = shell_run(argv, script, out, sizeof(out) - 1, &length, err, &pid);
     out[length > 0 ? length : 0] = '\0';
 
-    if (status != c->status)
-        printf("  %s: status %d, expected %d\n", c->name, status, c->status);
-    CHECK(status == c->status);
-    expect_text(c->name, "stdout", out, c->out);
-    expect_text(c->name, "stderr", err, expand(c->err));
+    if (status != want_status)
+        printf("  %s: status %d, expected %d\n", name, status, want_status);
+    CHECK(status == want_status);
+    expect_text(name, "stdout", out, want_out);
+    expect_text(name, "stderr", err, expand(want_err));
+}
+
+static void test_case(const shell_case_t *c)
+{
+    expect_run(c->name, NULL, c->script, c->out, c->err, c->status);
+}
+
+static void test_dash_c(const dash_c_case_t *c)
+{
+    char *argv[ARGS_MAX + 2] = {"/bin/sh"};
+    for (int i = 0; i < ARGS_MAX && c->args[i] != NULL; i++)
+        argv[i + 1] = (char *)c->args[i];
+    expect_run(c->name, argv, c->script, c->out, c->err, c->status);
+}
+
+// The status pclose or system returned: the exit status, or -1 if it did not exit
+static int exit_status(int raw)
+{
+    return raw != -1 && WIFEXITED(raw) ? WEXITSTATUS(raw) : -1;
+}
+
+/*
+ * mlibc's popen: a pipe, a fork, then "/bin/sh -c command" with the pipe as
+ * the command's stdout ("r") or stdin ("w"); pclose waits for it.
+ */
+static void test_popen(void)
+{
+    char line[64] = "";
+    FILE *file = popen("echo through popen | cat", "r");
+    CHECK(file != NULL);
+    if (file != NULL)
+    {
+        CHECK(fgets(line, sizeof(line), file) != NULL && strcmp(line, "through popen\n") == 0);
+        CHECK(fgets(line, sizeof(line), file) == NULL);
+        CHECK(exit_status(pclose(file)) == 0);
+    }
+
+    // pclose gives the command's status
+    file = popen("exit 5", "r");
+    CHECK(file != NULL);
+    if (file != NULL)
+    {
+        CHECK(fgets(line, sizeof(line), file) == NULL);
+        CHECK(exit_status(pclose(file)) == 5);
+    }
+
+    // "w": the command's stdout is ours, so ours is a pipe while popen forks, to read cat's back
+    int output[2];
+    CHECK(pipe(output) == 0);
+    fflush(stdout);
+    int saved = dup(1);
+    dup2(output[1], 1);
+    file = popen("cat", "w");
+    dup2(saved, 1);
+    close(saved);
+    close(output[1]);
+
+    CHECK(file != NULL);
+    if (file != NULL)
+    {
+        CHECK(fputs("into cat\n", file) >= 0);
+        CHECK(exit_status(pclose(file)) == 0); // its fclose flushes, then cat sees EOF
+    }
+
+    // cat has exited: every write end is closed, so this ends
+    char got[64];
+    long length = read_all(output[0], got, sizeof(got) - 1);
+    got[length > 0 ? length : 0] = '\0';
+    expect_text("popen w", "output", got, "into cat\n");
+    close(output[0]);
+}
+
+// mlibc's system: "/bin/sh -c -- command", waited for
+static void test_system(void)
+{
+    CHECK(system(NULL) != 0); // a shell is there
+    CHECK(exit_status(system("exit 3")) == 3);
+    CHECK(exit_status(system("/usr/tests/hello")) == 42);
+    CHECK(exit_status(system("/usr/tests/hello | cat")) == 0);
 }
 
 // $$ is the shell's own pid: only known once it is spawned
@@ -255,7 +375,7 @@ static void test_pid(void)
     static char out[OUTPUT_MAX], err[OUTPUT_MAX];
     long length = 0;
     pid_t pid = -1;
-    CHECK(shell_run("echo $$\n", out, sizeof(out) - 1, &length, err, &pid) == 0);
+    CHECK(shell_run(NULL, "echo $$\n", out, sizeof(out) - 1, &length, err, &pid) == 0);
     out[length > 0 ? length : 0] = '\0';
 
     char want[16];
@@ -279,7 +399,7 @@ static void test_binary(void)
 
     long length = 0;
     pid_t pid;
-    CHECK(shell_run("cat " BINARY_PATH " | cat | cat\n", got, sizeof(got), &length, err, &pid) == 0);
+    CHECK(shell_run(NULL, "cat " BINARY_PATH " | cat | cat\n", got, sizeof(got), &length, err, &pid) == 0);
     CHECK(length == size && memcmp(got, want, (size_t)size) == 0);
     expect_text("binary", "stderr", err, "");
 }
@@ -290,6 +410,10 @@ int main(void)
         test_case(&cases[i]);
     test_pid();
     test_binary();
+    for (size_t i = 0; i < sizeof(dash_c_cases) / sizeof(dash_c_cases[0]); i++)
+        test_dash_c(&dash_c_cases[i]);
+    test_popen();
+    test_system();
 
     // Every pipe is closed again: the next free fd is 3
     int fd = dup(0);
