@@ -2,6 +2,7 @@
 #include <addresses.h>
 #include <assert.h>
 #include <arch/mmu.h>
+#include <asm/irq_flags.h>
 #include <asm/memory.h>
 #include <mm/frame.h>
 #include <mm/kmalloc.h>
@@ -178,13 +179,21 @@ static void mm_address_space_test(void)
     if (arch_mmu_translate(arch_mmu_kernel_root(), USER_BASE, &physical) == 0)
         panic("User page leaked into the kernel root\n");
 
+    // IRQs off until the kernel root is back: this thread has no space of its own, so a
+    // switch away and back would activate the kernel root under the memcmp (it faulted on
+    // the second page once)
+    irq_flags_t flags = irq_save();
     address_space_activate(space);
 
     // Kernel code keeps running (kernel half shared) and sees the user data
-    if (memcmp((const void *)target, message, sizeof(message)) != 0)
-        panic("User pages do not hold the written data\n");
+    bool same = memcmp((const void *)target, message, sizeof(message)) == 0;
 
     address_space_activate(NULL);
+    irq_restore(flags);
+
+    if (!same)
+        panic("User pages do not hold the written data\n");
+
     address_space_destroy(space);
 }
 
