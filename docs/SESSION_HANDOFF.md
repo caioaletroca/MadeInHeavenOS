@@ -1428,7 +1428,8 @@ process->files[fd] ──▶ file_t { ops, flags, refs, private, node, offset } 
   (`sys_unlink`, libc `unlink`): a path ending in `/` is looked up whole (a file → the
   lookup's `-ENOTDIR`, a directory → `-EISDIR`); else `vfs_lookup_parent` (shared with
   `vfs_create`: the last component as a pointer and a length, the parent looked up through
-  mounts, `-EISDIR` for a trailing `/`, `-ENAMETOOLONG`, `-ENOTDIR`), then the parent's
+  mounts, `-ENOENT` for an empty path, `-EISDIR` for a trailing `/`, `-ENAMETOOLONG`,
+  `-ENOTDIR`), then the parent's
   `unlink` node op (`-EROFS` without one: initrd, devfs). A name is removed; the file goes
   when it has no names and no references (an open file stays usable). **`O_APPEND`**
   (`0x400`, Linux's 02000): a regular file's open gets `FILE_APPEND`; `vfs_file_write` then
@@ -3853,6 +3854,13 @@ sleep, semaphores, mutexes, reaper, input events + set 2 keyboard decoder.
           families (ids past 16 bits, set-id bits, links, refusals), leaving `grow/owned`
           (100000:200000, 0751: read back with debugfs), and busybox runs `chmod`, `cp -p`,
           `cp -R`, `cp -R -p` and ash's `umask`. Gate: 48 of 48 on both boots, e2fsck clean.
+        - VFS cleanup (2026-11-25, the user's): `1165461` moves `vfs_read_file`,
+          `vfs_lookup_parent`, `vfs_create`, `vfs_unlink`, `vfs_mkdir`, `vfs_rmdir` and
+          `vfs_rename` to `release_with` + `return_on_error` (`vfs_open` stays manual: its
+          node passes to the file). The review found `""` reaching `path[-1]` in
+          `vfs_lookup_parent`, after which `open` with `O_CREAT` or `mkdir` could add an
+          entry with no name to an ext2 working directory: `f3d2bb0` (`-ENOENT`), tested in
+          `e000e26`. Gate: 48 of 48 on both boots, e2fsck clean.
         - Next: threads, below (kernel stack guard pages first would help: see the debt list).
     - Threads (`clone`, pthreads) when a port needs them (Python, Node.js), with real locks
       for what one thread per process covers today (fd table, address space, regions,
