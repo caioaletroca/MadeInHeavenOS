@@ -150,16 +150,12 @@ long sys_open(uintptr_t path, int flags, uint32_t mode)
     process_t *current = scheduler_current()->process;
 
     long error;
-    char *buffer = user_path_copy(path, &error);
+    char *buffer release_with(kfree_ref) = user_path_copy(path, &error);
     if (buffer == NULL)
         return error;
 
     file_t *file = NULL;
-    long ret = vfs_open(buffer, flags & ~O_CLOEXEC, mode & ~current->files.umask, &file);
-
-    kfree(buffer);
-    if (ret < 0)
-        return ret;
+    return_on_error(vfs_open(buffer, flags & ~O_CLOEXEC, mode & ~current->files.umask, &file));
 
     int fd = process_fd_install(current, file);
     if (fd < 0)
@@ -330,20 +326,14 @@ long sys_truncate(uintptr_t path, long length)
         return -EINVAL;
 
     long error;
-    char *kernel_path = user_path_copy(path, &error);
+    char *kernel_path release_with(kfree_ref) = user_path_copy(path, &error);
     if (kernel_path == NULL)
         return error;
 
-    vfs_node_t *node;
-    int ret = vfs_lookup(kernel_path, &node);
-    kfree(kernel_path);
-    if (ret < 0)
-        return ret;
+    vfs_node_t *node release_with(vfs_node_put_ref) = NULL;
+    return_on_error(vfs_lookup(kernel_path, &node));
 
-    ret = vfs_truncate(node, (uint64_t)length);
-    vfs_node_put(node);
-
-    return ret;
+    return vfs_truncate(node, (uint64_t)length);
 }
 
 /**
