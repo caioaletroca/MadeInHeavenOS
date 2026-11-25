@@ -20,6 +20,21 @@
 
 static vfs_node_t *vfs_root;
 
+static inline bool vfs_name_is_dot(const char *name, size_t length)
+{
+    return length == 1 && name[0] == '.';
+}
+
+static inline bool vfs_name_is_doubledot(const char *name, size_t length)
+{
+    return length == 2 && name[0] == '.' && name[1] == '.';
+}
+
+static bool vfs_name_is_dots(const char *name, size_t length)
+{
+    return vfs_name_is_dot(name, length) || vfs_name_is_doubledot(name, length);
+}
+
 static uint32_t vfs_mode_type(vfs_node_type_t type)
 {
     switch (type)
@@ -240,11 +255,6 @@ static int vfs_link_path(vfs_node_t *link, const char *rest, char **out)
     return 0;
 }
 
-static inline bool vfs_name_is_dot(const char *name, size_t length)
-{
-    return length == 1 && name[0] == '.';
-}
-
 /**
  * Walks a path one name at a time, through ".." (out of mounts), into mounted roots, and
  * through symlinks: a link's target replaces its name in the path, and the walk goes on
@@ -278,7 +288,7 @@ static int vfs_walk(const char *path, bool follow_last, vfs_node_t **out)
             ret = -ENOTDIR;
         else if (vfs_name_is_dot(name, length))
             continue;
-        else if (length == 2 && name[0] == '.' && name[1] == '.')
+        else if (vfs_name_is_doubledot(name, length))
         {
             vfs_node_t *up = node;
             while (up->mount_point != NULL)
@@ -835,9 +845,9 @@ int vfs_rmdir(const char *path)
         return -EBUSY;
 
     return_on_error(vfs_lookup_parent(trimmed, &dir, &name, &length));
-    if (length == 1 && name[0] == '.')
+    if (vfs_name_is_dot(name, length))
         return -EINVAL;
-    else if (length == 2 && name[0] == '.' && name[1] == '.')
+    else if (vfs_name_is_doubledot(name, length))
         return -ENOTEMPTY;
     else if (dir->ops->rmdir == NULL)
         return -EROFS;
@@ -845,11 +855,6 @@ int vfs_rmdir(const char *path)
         return -EBUSY;
 
     return dir->ops->rmdir(dir, name, length);
-}
-
-static bool vfs_name_is_dots(const char *name, size_t length)
-{
-    return name[0] == '.' && (length == 1 || (length == 2 && name[1] == '.'));
 }
 
 int vfs_rename(const char *old_path, const char *new_path)
