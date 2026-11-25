@@ -112,6 +112,7 @@ process_t *process_create_init(address_space_t *space)
         p->pid = PROCESS_INIT_PID;
         p->tree.group = PROCESS_INIT_PID;
         p->tree.session = PROCESS_INIT_PID;
+        p->files.umask = 022; // as Linux's init: only the owner writes
         init_process = p;
     }
 
@@ -380,6 +381,7 @@ void process_files_inherit(process_t *child, process_t *parent)
             child->files.open[fd] = file_get(parent->files.open[fd]);
 
     child->files.close_on_exec = parent->files.close_on_exec;
+    child->files.umask = parent->files.umask;
 }
 
 void process_files_close_on_exec(process_t *p)

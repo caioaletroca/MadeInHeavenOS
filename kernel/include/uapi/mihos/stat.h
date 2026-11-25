@@ -12,6 +12,9 @@
 #define MIHOS_S_IFBLK 0060000 // block device (a disk)
 #define MIHOS_S_IFIFO 0010000 // FIFO (a pipe)
 #define MIHOS_S_IFLNK 0120000 // symbolic link
+#define MIHOS_S_ISUID 0004000 // set user id on exec
+#define MIHOS_S_ISGID 0002000 // set group id on exec
+#define MIHOS_S_IXGRP 0000010 // the group may execute it
 
 // st_rdev: which device a device file is, in Linux's encoding (the minor's low byte in bits 0-7,
 // the major's low 12 bits in 8-19, the rest above), so major()/minor() agree with mlibc's

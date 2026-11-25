@@ -38,6 +38,8 @@ typedef struct vfs_node
     uint64_t size;
     uint64_t ino;                      // inode number, unique within the file system
     uint32_t mode;                     // permission bits only (07777); the type is `type`
+    uint32_t uid;                      // owner
+    uint32_t gid;                      // group
     int64_t atime;                     // last read, seconds since 1970 (0: unknown)
     int64_t mtime;                     // last change of the contents
     int64_t ctime;                     // last change of the inode: contents, links or mode
@@ -67,6 +69,9 @@ typedef struct vfs_dirent
 // vfs_attributes_t.which: the fields a set_attributes call changes
 #define VFS_SET_ATIME 0x1
 #define VFS_SET_MTIME 0x2
+#define VFS_SET_MODE 0x4
+#define VFS_SET_UID 0x8
+#define VFS_SET_GID 0x10
 
 /**
  * @brief A change to a node's metadata (Linux's struct iattr): only the fields `which`
@@ -75,6 +80,9 @@ typedef struct vfs_dirent
 typedef struct vfs_attributes
 {
     uint32_t which; // VFS_SET_*
+    uint32_t mode;  // permissions (07777)
+    uint32_t uid;
+    uint32_t gid;
     int64_t atime;
     int64_t mtime;
     int64_t ctime; // the change's time: every change sets it

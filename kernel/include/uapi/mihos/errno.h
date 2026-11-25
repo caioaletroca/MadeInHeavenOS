@@ -35,6 +35,7 @@
 #define ENOTEMPTY 39    // directory not empty
 #define ELOOP 40        // too many symbolic links in one lookup
 #define EOVERFLOW 75    // value too large for its type: a gmtime year past an int
+#define EOPNOTSUPP 95   // operation not supported: the mode of a symlink
 #define ENOBUFS 105     // no buffer space: every block cache buffer is in use
 #define ETIMEDOUT 110   // timed out: a sleep with a time limit ran out
 

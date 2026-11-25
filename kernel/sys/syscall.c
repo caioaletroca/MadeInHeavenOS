@@ -118,6 +118,12 @@ long syscall_dispatch(unsigned long number, unsigned long arg0, unsigned long ar
         return sys_readlink((uintptr_t)arg0, (uintptr_t)arg1, (long)arg2);
     case SYS_SYMLINK:
         return sys_symlink((uintptr_t)arg0, (uintptr_t)arg1);
+    case SYS_FCHMODAT:
+        return sys_fchmodat((int)arg0, (uintptr_t)arg1, (uint32_t)arg2, (int)arg3);
+    case SYS_FCHOWNAT:
+        return sys_fchownat((int)arg0, (uintptr_t)arg1, (uint32_t)arg2, (uint32_t)arg3, (int)arg4);
+    case SYS_UMASK:
+        return sys_umask((uint32_t)arg0);
     default:
         return -ENOSYS;
     }

@@ -65,7 +65,7 @@ long sys_mkdir(uintptr_t path, uint32_t mode)
     if (kernel_path == NULL)
         return error;
 
-    int ret = vfs_mkdir(kernel_path, mode);
+    int ret = vfs_mkdir(kernel_path, mode & ~scheduler_current()->process->files.umask);
     kfree(kernel_path);
     return ret;
 }

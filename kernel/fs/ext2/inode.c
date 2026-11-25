@@ -1,7 +1,9 @@
 #include "internal.h"
 #include <mihos/errno.h>
+#include <mihos/stat.h>
 #include <mm/kmalloc.h>
 #include <string.h>
+#include <cleanup.h>
 
 // ---- Inodes and nodes: where an inode lives, reading it into a node, writing it back; the ops tables ----
 
@@ -142,6 +144,8 @@ int ext2_node_get(ext2_volume_t *volume, uint32_t ino, vfs_node_t *parent, vfs_n
     n->base.ino = ino;
     n->base.dev = volume->dev;
     n->base.mode = inode.i_mode & 07777;
+    n->base.uid = inode.i_uid | (uint32_t)inode.i_uid_high << 16;
+    n->base.gid = inode.i_gid | (uint32_t)inode.i_gid_high << 16;
     n->base.atime = inode.i_atime;
     n->base.mtime = inode.i_mtime;
     n->base.ctime = inode.i_ctime;
@@ -206,8 +210,49 @@ int ext2_times_store(ext2_node_t *node)
 }
 
 /**
- * @brief Change a node's metadata (the set_attributes op): the times attributes->which
- * names, and ctime; all three are stored with one write
+ * @brief Store a node's mode (its type and permissions) into its inode
+ *
+ * @param node: The ext2 node; the caller holds node->lock
+ * @return 0 on success, negative error code on failure
+ */
+static int ext2_mode_store(ext2_node_t *node)
+{
+    uint16_t type = EXT2_S_IFREG;
+    if (node->base.type == VFS_DIRECTORY)
+        type = EXT2_S_IFDIR;
+    else if (node->base.type == VFS_SYMLINK)
+        type = EXT2_S_IFLNK;
+
+    uint16_t mode = (uint16_t)(type | node->base.mode);
+    return ext2_disk_write(
+        node->volume,
+        ext2_inode_byte(node->volume, node->ino) + offsetof(ext2_inode_t, i_mode),
+        &mode,
+        sizeof(mode));
+}
+
+/**
+ * @brief Store a node's owner and group into its inode: the low halves are apart, the high
+ * halves are neighbours
+ *
+ * @param node: The ext2 node; the caller holds node->lock
+ * @return 0 on success, negative error code on failure
+ */
+static int ext2_owner_store(ext2_node_t *node)
+{
+    uint64_t byte = ext2_inode_byte(node->volume, node->ino);
+    uint16_t uid = (uint16_t)node->base.uid;
+    uint16_t gid = (uint16_t)node->base.gid;
+    uint16_t high[2] = {(uint16_t)(node->base.uid >> 16), (uint16_t)(node->base.gid >> 16)};
+
+    return_on_error(ext2_disk_write(node->volume, byte + offsetof(ext2_inode_t, i_uid), &uid, sizeof(uid)));
+    return_on_error(ext2_disk_write(node->volume, byte + offsetof(ext2_inode_t, i_gid), &gid, sizeof(gid)));
+    return ext2_disk_write(node->volume, byte + offsetof(ext2_inode_t, i_uid_high), high, sizeof(high));
+}
+
+/**
+ * @brief Change a node's metadata (the set_attributes op): the fields attributes->which
+ * names, and ctime. A file's new owner or group clears its set-id bits
  *
  * @param node: The node
  * @param attributes: What changes (ctime always)
@@ -218,10 +263,31 @@ int ext2_set_attributes(vfs_node_t *node, const vfs_attributes_t *attributes)
     ext2_node_t *n = EXT2_NODE(node);
     guard(mutex, &n->lock);
 
-    if (attributes->which & VFS_SET_ATIME)
+    uint32_t which = attributes->which;
+    if (which & VFS_SET_ATIME)
         node->atime = attributes->atime;
-    if (attributes->which & VFS_SET_MTIME)
+    if (which & VFS_SET_MTIME)
         node->mtime = attributes->mtime;
+    if (which & VFS_SET_UID)
+        node->uid = attributes->uid;
+    if (which & VFS_SET_GID)
+        node->gid = attributes->gid;
+
+    if (which & VFS_SET_MODE)
+        node->mode = attributes->mode;
+    else if ((which & (VFS_SET_UID | VFS_SET_GID)) && node->type == VFS_FILE)
+    {
+        // A program must not keep its set-id bits under a new owner (as Linux, root included).
+        // Set-group-id without group execute means something else: it stays
+        node->mode &= ~MIHOS_S_ISUID;
+        if (node->mode & MIHOS_S_IXGRP)
+            node->mode &= ~MIHOS_S_ISGID;
+    }
     node->ctime = attributes->ctime;
+
+    if (which & (VFS_SET_UID | VFS_SET_GID))
+        return_on_error(ext2_owner_store(n));
+    if (which & (VFS_SET_MODE | VFS_SET_UID | VFS_SET_GID))
+        return_on_error(ext2_mode_store(n));
     return ext2_times_store(n);
 }

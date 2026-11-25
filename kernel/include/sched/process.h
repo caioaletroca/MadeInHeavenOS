@@ -78,6 +78,7 @@ typedef struct
     struct file *open[PROCESS_MAX_FILES]; // indexed by fd
     uint32_t close_on_exec;               // bit n: close fd n at exec. Only meaningful for an open fd
     struct vfs_node *cwd;                 // where relative paths start (one reference); NULL: the root
+    uint32_t umask;                       // permissions new files don't get (0777); exec keeps it
 } process_files_t;
 
 /**

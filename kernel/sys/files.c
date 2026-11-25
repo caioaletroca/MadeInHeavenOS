@@ -155,7 +155,7 @@ long sys_open(uintptr_t path, int flags, uint32_t mode)
         return error;
 
     file_t *file = NULL;
-    long ret = vfs_open(buffer, flags & ~O_CLOEXEC, mode, &file);
+    long ret = vfs_open(buffer, flags & ~O_CLOEXEC, mode & ~current->files.umask, &file);
 
     kfree(buffer);
     if (ret < 0)
@@ -377,50 +377,54 @@ static int utime_make(const struct mihos_timespec *given, int64_t now, uint32_t 
 }
 
 /**
- * The node utimensat changes: dirfd's own file for a NULL path (futimens) or for ""
- * with AT_EMPTY_PATH; else the path, absolute or from the working directory.
- * AT_SYMLINK_NOFOLLOW: a symlink as the last name is changed itself.
+ * An open fd's own node.
+ *
+ * @param fd The fd.
+ * @param node Receives the node, as a new reference.
+ * @return 0, -EBADF, or -EINVAL for a file with no node.
+ */
+static int fd_node(int fd, vfs_node_t **node)
+{
+    file_t *file = sys_file(fd);
+    if (file == NULL)
+        return -EBADF;
+    if (file->node == NULL)
+        return -EINVAL;
+
+    vfs_node_get(file->node);
+    *node = file->node;
+    return 0;
+}
+
+/**
+ * The node a call with a dirfd and a path changes: the path's, absolute or from the working
+ * directory; dirfd's own for "" with AT_EMPTY_PATH. AT_SYMLINK_NOFOLLOW: a symlink as the
+ * last name is the node itself.
  *
  * @param dirfd AT_FDCWD, or an open fd.
- * @param path User path, or 0.
+ * @param path User path.
  * @param flags AT_* flags (already checked).
  * @param node Receives the node, as a new reference.
- * @return 0, -EBADF, -ENOENT, -ENOSYS for a relative path from a directory fd
+ * @return 0, -EFAULT, -EBADF, -ENOENT, -ENOSYS for a relative path from a directory fd
  *         (no *at lookups yet), or -errno.
  */
-static int utimensat_node(int dirfd, uintptr_t path, int flags, vfs_node_t **node)
+static int path_node(int dirfd, uintptr_t path, int flags, vfs_node_t **node)
 {
-    char *kernel_path = NULL;
-    if (path != 0)
-    {
-        long error;
-        kernel_path = user_path_copy(path, &error);
-        if (kernel_path == NULL)
-            return error;
-    }
+    long error;
+    char *kernel_path = user_path_copy(path, &error);
+    if (kernel_path == NULL)
+        return error;
 
-    // dirfd's own file
-    if (kernel_path == NULL || (kernel_path[0] == '\0' && (flags & AT_EMPTY_PATH)))
-    {
-        kfree(kernel_path);
-        file_t *file = sys_file(dirfd);
-        if (file == NULL)
-            return -EBADF;
-        if (file->node == NULL)
-            return -EINVAL;
-        vfs_node_get(file->node);
-        *node = file->node;
-        return 0;
-    }
+    int ret;
+    if (kernel_path[0] == '\0' && (flags & AT_EMPTY_PATH))
+        ret = fd_node(dirfd, node);
+    else if (kernel_path[0] != '/' && dirfd != AT_FDCWD)
+        ret = -ENOSYS;
+    else if (flags & AT_SYMLINK_NOFOLLOW)
+        ret = vfs_lookup_link(kernel_path, node);
+    else
+        ret = vfs_lookup(kernel_path, node);
 
-    // A relative path from a directory fd needs lookups from a node (the *at family)
-    if (kernel_path[0] != '/' && dirfd != AT_FDCWD)
-    {
-        kfree(kernel_path);
-        return -ENOSYS;
-    }
-
-    int ret = flags & AT_SYMLINK_NOFOLLOW ? vfs_lookup_link(kernel_path, node) : vfs_lookup(kernel_path, node);
     kfree(kernel_path);
     return ret;
 }
@@ -457,8 +461,75 @@ long sys_utimensat(int dirfd, uintptr_t path, uintptr_t times, int flags)
     }
 
     vfs_node_t *node release_with(vfs_node_put_ref) = NULL;
-    return_on_error(utimensat_node(dirfd, path, flags, &node));
+    return_on_error(path == 0 ? fd_node(dirfd, &node) : path_node(dirfd, path, flags, &node));
     return vfs_set_attributes(node, &attributes);
+}
+
+/**
+ * Change a file's permissions (mlibc's chmod, fchmod and fchmodat).
+ *
+ * @param dirfd AT_FDCWD, or the fd whose file is changed ("" with AT_EMPTY_PATH).
+ * @param path User path.
+ * @param mode The permissions (07777; other bits are ignored).
+ * @param flags AT_SYMLINK_NOFOLLOW, AT_EMPTY_PATH.
+ * @return 0, -EINVAL (unknown flag), -EOPNOTSUPP (a symlink itself), -EROFS, or what
+ *         finding the node returns.
+ */
+long sys_fchmodat(int dirfd, uintptr_t path, uint32_t mode, int flags)
+{
+    if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH))
+        return -EINVAL;
+
+    vfs_node_t *node release_with(vfs_node_put_ref) = NULL;
+    return_on_error(path_node(dirfd, path, flags, &node));
+    if (node->type == VFS_SYMLINK)
+        return -EOPNOTSUPP;
+
+    vfs_attributes_t attributes = {
+        .which = VFS_SET_MODE,
+        .mode = mode & 07777,
+    };
+    return vfs_set_attributes(node, &attributes);
+}
+
+/**
+ * Change a file's owner and group (mlibc's chown, lchown, fchown and fchownat).
+ *
+ * @param dirfd AT_FDCWD, or the fd whose file is changed ("" with AT_EMPTY_PATH).
+ * @param path User path.
+ * @param uid The owner; (uint32_t)-1 leaves it.
+ * @param gid The group; (uint32_t)-1 leaves it.
+ * @param flags AT_SYMLINK_NOFOLLOW, AT_EMPTY_PATH.
+ * @return 0, -EINVAL (unknown flag), -EROFS, or what finding the node returns.
+ */
+long sys_fchownat(int dirfd, uintptr_t path, uint32_t uid, uint32_t gid, int flags)
+{
+    if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH))
+        return -EINVAL;
+
+    vfs_attributes_t attributes = {.uid = uid, .gid = gid};
+    if (uid != UINT32_MAX)
+        attributes.which |= VFS_SET_UID;
+    if (gid != UINT32_MAX)
+        attributes.which |= VFS_SET_GID;
+
+    vfs_node_t *node release_with(vfs_node_put_ref) = NULL;
+    return_on_error(path_node(dirfd, path, flags, &node));
+    return vfs_set_attributes(node, &attributes);
+}
+
+/**
+ * Set the permissions new files and directories don't get. Never fails.
+ *
+ * @param mask The permissions to leave out (0777; other bits are ignored).
+ * @return The mask before.
+ */
+long sys_umask(uint32_t mask)
+{
+    process_t *current = scheduler_current()->process;
+    uint32_t old = current->files.umask;
+    current->files.umask = mask & 0777;
+    return old;
 }
 
 /**

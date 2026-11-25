@@ -128,7 +128,10 @@ typedef struct ext2_inode
     uint32_t i_file_acl;                   // 104
     uint32_t i_size_high;                  // 108: high 32 bits of a regular file's size (large_file)
     uint32_t i_faddr;                      // 112
-    uint8_t i_osd2[12];                    // 116
+    uint8_t i_osd2_start[4];               // 116
+    uint16_t i_uid_high;                   // 120: high 16 bits of the owner
+    uint16_t i_gid_high;                   // 122
+    uint32_t i_reserved;                   // 124
 } ext2_inode_t;                            // 128: revision 1 inodes may be bigger; the rest is ignored
 
 typedef struct ext2_dirent
@@ -149,5 +152,6 @@ _Static_assert(sizeof(ext2_group_t) == 32, "ext2 group descriptor size");
 _Static_assert(sizeof(ext2_inode_t) == 128, "ext2 inode size");
 _Static_assert(offsetof(ext2_inode_t, i_block) == 40, "ext2 i_block offset");
 _Static_assert(offsetof(ext2_dirent_t, name) == 8, "ext2 directory entry header");
+_Static_assert(offsetof(ext2_inode_t, i_uid_high) == 120, "ext2 i_uid_high offset");
 
 #endif /* _FS_EXT2_DISK_FORMAT_H_ */

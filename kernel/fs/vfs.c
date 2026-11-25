@@ -77,6 +77,8 @@ void vfs_node_init(vfs_node_t *node, vfs_node_type_t type, const vfs_node_ops_t 
     node->size = 0;
     node->ops = ops;
     node->mode = 0;
+    node->uid = 0;
+    node->gid = 0;
     node->atime = 0;
     node->mtime = 0;
     node->ctime = 0;
@@ -508,6 +510,8 @@ void vfs_stat(vfs_node_t *node, struct mihos_stat *stat)
     stat->st_ino = node->ino;
     stat->st_nlink = 1;
     stat->st_mode = vfs_mode_type(node->type) | node->mode;
+    stat->st_uid = node->uid;
+    stat->st_gid = node->gid;
     stat->st_size = size;
     stat->st_blksize = PAGE_SIZE;
     stat->st_blocks = ALIGN_UP(size, 512) / 512;
