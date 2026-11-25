@@ -3860,7 +3860,9 @@ sleep, semaphores, mutexes, reaper, input events + set 2 keyboard decoder.
           node passes to the file). The review found `""` reaching `path[-1]` in
           `vfs_lookup_parent`, after which `open` with `O_CREAT` or `mkdir` could add an
           entry with no name to an ext2 working directory: `f3d2bb0` (`-ENOENT`), tested in
-          `e000e26`. Gate: 48 of 48 on both boots, e2fsck clean.
+          `e000e26`. Then `ebeca1e` names the "." and ".." checks (`vfs_name_is_dot`,
+          `vfs_name_is_doubledot`, `vfs_name_is_dots`) and `ca2d4d2` moves `sys_open` and
+          `sys_truncate` to guards. Gate: 48 of 48 on both boots, e2fsck clean.
         - Next: threads, below (kernel stack guard pages first would help: see the debt list).
     - Threads (`clone`, pthreads) when a port needs them (Python, Node.js), with real locks
       for what one thread per process covers today (fd table, address space, regions,
