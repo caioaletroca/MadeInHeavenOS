@@ -1004,7 +1004,8 @@ L4[256..511] kernel half  shared: arch_mmu_init gives every entry an L3 table at
   internal.h     what sys/ shares (ext2's pattern): the common includes, the helpers and every
                  sys_* the dispatch calls, grouped by file; nothing outside sys/ includes it
   user_copy.c    syscall_space, user_string_copy, user_path_copy
-  files.c        sys_file (fd → file_t); open read write lseek close dup dup2 ioctl truncate ftruncate utimensat pipe fcntl
+  files.c        sys_file (fd → file_t); open read write lseek close dup dup2 ioctl truncate ftruncate utimensat
+                 fchmodat fchownat umask pipe fcntl
   directories.c  getdents unlink mkdir rmdir rename symlink chdir getcwd
   stat.c         stat lstat fstat readlink
   processes.c    exit spawn fork exec wait getpid getppid (child_create, program_load, spawn_args_t,
@@ -1147,7 +1148,7 @@ process_create(space) ──▶ process_fd_install(p, file) ×N ──▶ proces
   `exec_done`; under `process_tree_lock`), `stop` (`process_stop_t`: `stopped`, `reported`,
   `signal`, `resume_waiters`), `signals` (`process_signals_t`: `pending`, `blocked`,
   `actions[NSIG]`; under `lock`) and `files` (`process_files_t`: `open[16]`, `close_on_exec`,
-  `cwd`). So `p->tree.parent`, `p->signals.blocked`, `p->files.open[fd]`, and
+  `cwd`, `umask`). So `p->tree.parent`, `p->signals.blocked`, `p->files.open[fd]`, and
   `list_container(pos, process_t, tree.sibling)`. The text below names fields without their
   group. Allocated with `kzalloc`.
 - **Current directory:** `cwd` is a `vfs_node_t` with one reference, NULL meaning the root (so
@@ -1421,7 +1422,7 @@ process->files[fd] ──▶ file_t { ops, flags, refs, private, node, offset } 
   once: a dangling symlink is `-ENOENT` to look up and `-EEXIST` to create (its name is
   taken), so a loop would never end (Linux creates the file the link names: debt). An existing file with `O_CREAT | O_EXCL` → `-EEXIST`; `O_EXCL`
   alone is ignored (POSIX leaves it undefined, Linux ignores it). The new node then goes
-  through the usual checks (`O_TRUNC` on it is a no-op). No umask. libc: `open` reads its
+  through the usual checks (`O_TRUNC` on it is a no-op). `sys_open` and `sys_mkdir` take the umask's bits off the mode first. libc: `open` reads its
   `mode_t` with `va_arg` only with `O_CREAT`; `creat(path, mode)` = `open(path, O_WRONLY |
   O_CREAT | O_TRUNC, mode)` (an existing file keeps its mode). **`vfs_unlink(path)`**
   (`sys_unlink`, libc `unlink`): a path ending in `/` is looked up whole (a file → the
@@ -1450,8 +1451,8 @@ process->files[fd] ──▶ file_t { ops, flags, refs, private, node, offset } 
   so it is read and held under the node's spinlock (`vfs_node_parent`, used by `vfs_lookup`'s
   `..` and `vfs_getcwd`) and swapped the same way (`vfs_node_set_parent`, the old parent put
   after the lock). **`vfs_set_attributes(node, attributes)`** (D10g; Linux's `setattr`): a
-  `vfs_attributes_t` with a `which` mask (`VFS_SET_ATIME`, `VFS_SET_MTIME`; `chmod`'s mode is
-  the next bit when it comes) and the fields it names; `which` 0 → 0, nothing changes; no
+  `vfs_attributes_t` with a `which` mask (`VFS_SET_ATIME`, `_MTIME`, `_MODE`, `_UID`, `_GID`)
+  and the fields it names; `which` 0 → 0, nothing changes; no
   `set_attributes` op → `-EROFS` (initrd, devfs, read-only ext2); else the VFS sets `ctime` to
   `clock_seconds()` on a copy and calls the op. **`utimensat(dirfd, path, times, flags)`**
   (`sys_utimensat`, `SYS_UTIMENSAT` 54, `files.c`; mlibc's `Utimensat` sysdep, which `utime`,
@@ -1459,12 +1460,21 @@ process->files[fd] ──▶ file_t { ops, flags, refs, private, node, offset } 
   `times` 0 → both now, else two `mihos_timespec`s (`-EFAULT`), each `MIHOS_UTIME_NOW` → now,
   `MIHOS_UTIME_OMIT` → its bit cleared, else `tv_nsec` outside 0–999 999 999 → `-EINVAL`, the
   seconds kept (`utime_make`); checked before the lookup, as Linux. The node
-  (`utimensat_node`): a NULL path (futimens) or `""` with `AT_EMPTY_PATH` → `dirfd`'s file
-  (`-EBADF`); a relative path from a real `dirfd` → `-ENOSYS` (no `*at` lookups); else
+  (`path_node`, shared with chmod and chown; `fd_node` for an fd's own): a NULL path
+  (futimens, only here) or `""` with `AT_EMPTY_PATH` → `dirfd`'s file (`-EBADF`); a relative path from a real `dirfd` → `-ENOSYS` (no `*at` lookups); else
   `vfs_lookup` (`""` → `-ENOENT`); with `AT_SYMLINK_NOFOLLOW`, `vfs_lookup_link`: a symlink
   as the last name gets the times itself (ext2; the initrd's is `-EROFS`). `AT_FDCWD` (-100), `AT_SYMLINK_NOFOLLOW` (0x100), `AT_EMPTY_PATH` (0x1000,
   `_GNU_SOURCE` in mlibc's `<fcntl.h>`) are in `uapi/mihos/fcntl.h`, `MIHOS_UTIME_*` in
-  `uapi/mihos/stat.h`, all Linux's values. Directories open (listed with
+  `uapi/mihos/stat.h`, all Linux's values. **`fchmodat(dirfd, path, mode, flags)`** (58) and
+  **`fchownat(dirfd, path, uid, gid, flags)`** (59; D10g batch 8): one call per family, as Linux's
+  `fchmodat2` and `fchownat` (mlibc's `chmod`/`fchmod`/`fchmodat` and
+  `chown`/`lchown`/`fchown`/`fchownat`); a NULL path → `-EFAULT`. chmod takes 07777 and refuses
+  a symlink itself (`-EOPNOTSUPP`, as Linux); chown leaves an id given as -1 (both: nothing
+  changes, not even ctime, where Linux sets it; POSIX allows either). A file's new owner or
+  group clears set-user-id, and set-group-id if the group may execute it, root included (Linux's
+  rule; in `ext2_set_attributes`, under the node's lock). **`umask(mask)`** (60): 0777 kept, the
+  old one returned; `process_create_init` sets 022, fork and spawn copy it
+  (`process_files_inherit`), exec keeps it. Directories open (listed with
   `getdents`); reading one gives `-EISDIR`. `vfs_read`: a directory → `-EISDIR`, a node without
   a `read` op (character devices, read through their `file_ops`) → `-EINVAL`. A block device is
   read like a file: `lseek` works on it, since only `VFS_CHARDEV` is refused.
@@ -1508,7 +1518,7 @@ process->files[fd] ──▶ file_t { ops, flags, refs, private, node, offset } 
   read as "not counted" for directories), `st_size` (0 for character and block devices, as on
   Linux: a disk's size comes from `lseek(SEEK_END)`, which uses `node->size`), `st_blksize` =
   `PAGE_SIZE`, `st_blocks` in 512-byte units (0 for devices), `st_atim`/`st_mtim`/`st_ctim` = `node->atime`/`mtime`/`ctime` (seconds, `tv_nsec` 0), `st_dev` = `node->dev`,
-  `st_rdev` = `node->rdev`; `st_uid`, `st_gid` 0.
+  `st_rdev` = `node->rdev`, `st_uid`/`st_gid` = `node->uid`/`gid` (0 outside ext2).
 - **Console backend** (`driver/console.c`): `console_init` registers `console` in devfs (5:1,
   `0600`, Linux's numbers and mode) with the console's `file_ops`; `console_open`, once `/`
   and `/dev` are mounted (Linux's `console_on_rootfs`), `vfs_open`s
@@ -2352,7 +2362,8 @@ lookup(dir, name) ─▶ ext2_dir_lookup ─ cursor over records in leased block
 
 - **On-disk format** (`fs/ext2/disk_format.h`, private to the folder): `ext2_super_t` (1024 bytes at byte
   1024 of the disk), `ext2_group_t` (32), `ext2_inode_t` (the first 128 bytes of an inode),
-  `ext2_dirent_t` (8-byte header + name), with `_Static_assert`s on sizes and offsets; read in
+  `ext2_dirent_t` (8-byte header + name), with `_Static_assert`s on sizes and offsets (an owner's
+  high 16 bits are in `i_uid_high`/`i_gid_high`, 120 and 122, Linux's use of osd2); read in
   place from cache buffers, little-endian like x86 (a big-endian arch needs conversions).
   `ext2_super_t` names `s_min_extra_isize`/`s_want_extra_isize` (348, 350) between two unused
   ranges; `EXT2_INODE_EXTRA_ISIZE` (128: a large inode's `i_extra_isize`), `EXT2_INDEX_FL`
@@ -2977,7 +2988,8 @@ link.next == MALLOC_MAGIC while allocated; size in UNITs (sizeof(block_t)), head
   (`ext2_atime_due`): only if atime ≤ mtime or ≤ ctime (unread since the change) or a day
   old, so repeated reads cost no disk writes; best effort, never on a read-only volume.
   `utimensat` sets atime and mtime as asked through `ext2_set_attributes` (the
-  `set_attributes` op, writable volumes only: the times `which` names, ctime, one store).
+  `set_attributes` op, writable volumes only: the fields `which` names, ctime; the owner and the
+  mode have their own stores).
   `ext2_times_store` writes all three with one 12-byte write, in the disk's order (`i_atime`
   8, `i_ctime` 12, `i_mtime` 16, a `_Static_assert` on it). `i_dtime` = the free's time, at
   least `s_inodes_count`. The superblock gets `s_mtime` and `s_wtime` at a writable mount and
@@ -3832,8 +3844,16 @@ sleep, semaphores, mutexes, reaper, input events + set 2 keyboard decoder.
         - Stability (2026-11-24): the SIGILL was libk's recursive `strlen` (the fixed bugs,
           above): `048e4b8`, `906d5c5`, and `059b44f` for `mm_selftest`. Gate: 48 of 48 on
           both boots, e2fsck clean; 30 of 30 live boots, five at a time.
-        - Next: applets beyond the cases may want more (`cp -p` wants `fchmod`: the next
-          `set_attributes` bit); otherwise threads, below.
+        - chmod, chown and umask, batch 8 (the user wrote the kernel and fork sides): `08c27a3`
+          (see `fchmodat` under the VFS), the fork's `ef6c002c` (`9f6aaeb`). `cp -p` calls
+          `utimes`, `chown` and `chmod` (`lchown` for a link), not `fchmod`; without a umask
+          mlibc's `umask` returned -1, which busybox used: `chmod +x` changed nothing and
+          `cp -R` would make 0700 directories. The review caught `sys_mkdir` without the `~`
+          (`mode & umask`: a 0700 directory came out 0). `1305e42`: `ext2` tests the three
+          families (ids past 16 bits, set-id bits, links, refusals), leaving `grow/owned`
+          (100000:200000, 0751: read back with debugfs), and busybox runs `chmod`, `cp -p`,
+          `cp -R`, `cp -R -p` and ash's `umask`. Gate: 48 of 48 on both boots, e2fsck clean.
+        - Next: threads, below (kernel stack guard pages first would help: see the debt list).
     - Threads (`clone`, pthreads) when a port needs them (Python, Node.js), with real locks
       for what one thread per process covers today (fd table, address space, regions,
       `brk`); SMP last.
@@ -4021,7 +4041,14 @@ A stub `riscv64`/`qemu-virt` (or custom CPU) target implementing the contracts w
   `/bin:/usr/bin`): `env -i cmd` finds nothing unless `cmd` is a path.
 - The fork's `clearenv` fix (`9d5d2017`) is managarm's bug too: send it upstream as a PR.
 - Every process is root: no `setuid`/`setgid`, no saved ids or supplementary groups, and no
-  permission checks on files (ext2 keeps owners and modes, the kernel ignores them).
+  permission checks on files (chmod and chown store owners and modes, the kernel ignores them).
+  A new file is always 0:0 (create, mkdir and symlink pass no owner; a set-group-id directory
+  doesn't give its group), and a write or truncate doesn't clear set-id bits (Linux does).
+- chmod and chown are `-EROFS` on devfs nodes and pipes (no `set_attributes` op; Linux allows
+  both), and `fchownat(AT_FDCWD, "", ..., AT_EMPTY_PATH)` is `-EBADF` (Linux: the working
+  directory).
+- busybox's `chown` applet is off (`applets.config`: `CONFIG_CHOWN=y` turns it on), and so are
+  `stat -c` and `touch -d`.
 - `O_NONBLOCK` is accepted by `F_SETFL` and ignored (Linux ignores only what it does not
   support): pipes and the tty always block. A program expecting `EAGAIN` would hang; make
   them honour it when a port needs it.
@@ -4127,7 +4154,7 @@ A stub `riscv64`/`qemu-virt` (or custom CPU) target implementing the contracts w
   a disk carried over shows 1901), ours unsigned (2106), and nothing clamps a time
   `utimensat` sets: one before 1970 or past 2106 wraps when stored (Linux clamps to the
   range the inode holds).
-- `utimensat` with a relative path from a directory fd is `-ENOSYS` (no lookups from a node:
+- `utimensat`, `fchmodat` and `fchownat` with a relative path from a directory fd are `-ENOSYS` (no lookups from a node:
   the `*at` family); `futimens` on an fd with no node (`file->node` NULL) is `-EINVAL`, where
   Linux sets a pipe's times.
 - Symlinks: no `symlinkat` (no `*at` family); `open` with `O_CREAT` through a
@@ -4316,8 +4343,7 @@ A stub `riscv64`/`qemu-virt` (or custom CPU) target implementing the contracts w
   allocates that size); no `fseeko`/`ftello` (`long` is 64-bit
   already) or `fgetpos`/`fsetpos`; `fread` copies everything through the 512-byte buffer (glibc
   reads a big request straight into the caller's memory); no `"e"` mode (the kernel's `open` has no `O_CLOEXEC`); `fdopen` cannot check the mode
-  against the fd's or set `O_APPEND` for `"a"` (no `F_GETFL`/`F_SETFL`); no umask, files get
-  `0666`; `BUFSIZ` is 512 (glibc 8192, or the file's `st_blksize`); no stream locking (needed
+  against the fd's or set `O_APPEND` for `"a"` (no `F_GETFL`/`F_SETFL`); `BUFSIZ` is 512 (glibc 8192, or the file's `st_blksize`); no stream locking (needed
   with user threads).
   `fgets` copies byte by byte through `fgetc` (could copy `[pos, len)` up to the `'\n'` at once).
 - Bochs (win32 GUI) sends Left Ctrl for the ABNT2 `/ ?` key, so `KEY_RO` can only be tested on QEMU.
@@ -4414,7 +4440,7 @@ A stub `riscv64`/`qemu-virt` (or custom CPU) target implementing the contracts w
     cannot be seen or unlinked; an `O_APPEND` file's
     offset is the size read after its write, so another appender's bytes may come before it
     (Linux returns the exact end from inside the write); a failure to free an unlinked file at
-    its last put only logs (a leak); no umask;
+    its last put only logs (a leak);
     permissions stored, never checked; `s_mnt_count` is not counted; a not-clean or erroneous volume only warns; the
     halt hook marks the volume clean before the cache sync, and the sync may sleep (a mutex),
     so another process could still write between the two (nothing stops other processes at
