@@ -649,11 +649,14 @@ static const file_ops_t vfs_file_ops = {
  * @param dir Pointer to store the parent directory node.
  * @param name Pointer to store the last component's name (points into path).
  * @param length Pointer to store the length of the last component's name.
- * @return 0 on success, or a negative error code on failure.
+ * @return 0, -ENOENT for an empty path, -EISDIR for one ending in '/', -ENAMETOOLONG,
+ * -ENOMEM, -ENOTDIR, or the parent's lookup error.
  */
 static int vfs_lookup_parent(const char *path, vfs_node_t **dir, const char **name, size_t *length)
 {
     size_t end = strlen(path);
+    if (end == 0)
+        return -ENOENT; // an empty path names nothing (POSIX)
     if (path[end - 1] == '/')
         return -EISDIR; // "create a directory?" (Linux's answer too); vfs_open's lookup failed, so the path is "/x" or longer
 
@@ -719,9 +722,9 @@ static char *vfs_path_trimmed(const char *path)
  * @param path The absolute path of the file to create.
  * @param mode The permissions for the new file (07777).
  * @param out Receives the new file's node, as a new reference.
- * @return 0, -EISDIR for a path ending in '/', -ENAMETOOLONG, the parent's lookup error,
- * -ENOTDIR, -EROFS (the parent's file system cannot create), -EEXIST if the name was
- * made meanwhile, or the file system's error.
+ * @return 0, vfs_lookup_parent's errors (-ENOENT for an empty path, -EISDIR for one ending
+ * in '/', the parent's lookup error, ...), -EROFS (the parent's file system cannot create),
+ * -EEXIST if the name was made meanwhile, or the file system's error.
  */
 static int vfs_create(const char *path, uint32_t mode, vfs_node_t **out)
 {
