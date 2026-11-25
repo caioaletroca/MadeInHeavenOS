@@ -16,7 +16,8 @@
  * stat, reads through open/lseek/read (big.txt across direct, single and
  * double indirect blocks, the sparse file's hole), overwrites in place,
  * creating and removing names, renames, setting times, symlinks (followed,
- * read and made), permissions, owners and the umask, and what is refused.
+ * read and made), permissions, owners and the umask, the empty path, and what
+ * is refused.
  */
 
 #define MNT "/mnt"
@@ -1159,6 +1160,42 @@ static void test_umask(void)
 #undef PL
 #undef PD
 
+/*
+ * The empty path names nothing (POSIX: ENOENT), from inside a directory of the disk: a path
+ * that has no name must not make, remove or move anything in the working directory.
+ */
+static void test_empty_paths(void)
+{
+    char start[128];
+
+    CHECK(getcwd(start, sizeof(start)) != NULL);
+    CHECK(mkdir(MNT "/grow/nameless", 0755) == 0 && chdir(MNT "/grow/nameless") == 0);
+    make_file("f", "f");
+
+    errno = 0;
+    CHECK(open("", O_RDONLY) == -1 && errno == ENOENT);
+    errno = 0;
+    CHECK(open("", O_WRONLY | O_CREAT, 0644) == -1 && errno == ENOENT);
+    errno = 0;
+    CHECK(open("", O_WRONLY | O_CREAT | O_EXCL, 0644) == -1 && errno == ENOENT);
+    errno = 0;
+    CHECK(mkdir("", 0755) == -1 && errno == ENOENT);
+    errno = 0;
+    CHECK(rmdir("") == -1 && errno == ENOENT);
+    errno = 0;
+    CHECK(unlink("") == -1 && errno == ENOENT);
+    errno = 0;
+    CHECK(symlink("f", "") == -1 && errno == ENOENT);
+    CHECK(refused("", "g", ENOENT) && refused("f", "", ENOENT));
+    errno = 0;
+    CHECK(chdir("") == -1 && errno == ENOENT);
+
+    // Only f was ever in it: rmdir would refuse a directory with anything left
+    expect_text("f", "f");
+    CHECK(unlink("f") == 0);
+    CHECK(chdir(start) == 0 && rmdir(MNT "/grow/nameless") == 0);
+}
+
 static void test_refusals(void)
 {
     char buffer[64];
@@ -1207,6 +1244,7 @@ int main(void)
     test_chmod();
     test_chown();
     test_umask();
+    test_empty_paths();
     test_refusals();
 
     // Every fd and stream was closed: the next open gets fd 3 again
