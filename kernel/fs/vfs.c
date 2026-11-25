@@ -525,25 +525,17 @@ void vfs_stat(vfs_node_t *node, struct mihos_stat *stat)
 
 int vfs_read_file(const char *path, void **data, size_t *size)
 {
-    vfs_node_t *node;
-    int ret = vfs_lookup(path, &node);
-    if (ret < 0)
-        return ret;
+    vfs_node_t *node release_with(vfs_node_put_ref) = NULL;
+    return_on_error(vfs_lookup(path, &node));
 
     // Ensure the node is a file before attempting to read it
     if (node->type != VFS_FILE)
-    {
-        vfs_node_put(node);
         return -EISDIR;
-    }
 
     size_t s = node->size;
     void *buffer = kmalloc(s ? s : 1);
     if (buffer == NULL)
-    {
-        vfs_node_put(node);
         return -ENOMEM;
-    }
 
     size_t done = 0;
     while (done < s)
@@ -552,13 +544,11 @@ int vfs_read_file(const char *path, void **data, size_t *size)
         if (n <= 0)
         {
             kfree(buffer);
-            vfs_node_put(node);
             return n < 0 ? (int)n : -EIO;
         }
         done += n;
     }
 
-    vfs_node_put(node);
     *data = buffer;
     *size = done;
 
@@ -675,7 +665,7 @@ static int vfs_lookup_parent(const char *path, vfs_node_t **dir, const char **na
     if (end - start > VFS_NAME_MAX)
         return -ENAMETOOLONG;
 
-    char *parent_path = kmalloc(start + 2);
+    char *parent_path release_with(kfree_ref) = kmalloc(start + 2);
     if (parent_path == NULL)
         return -ENOMEM;
     // Ensure the parent path is null-terminated even if start is 0
@@ -688,11 +678,7 @@ static int vfs_lookup_parent(const char *path, vfs_node_t **dir, const char **na
     }
 
     vfs_node_t *d;
-    int ret = vfs_lookup(parent_path, &d);
-    kfree(parent_path);
-    if (ret < 0)
-        return ret;
-
+    return_on_error(vfs_lookup(parent_path, &d));
     if (d->type != VFS_DIRECTORY)
     {
         vfs_node_put(d);
@@ -741,21 +727,14 @@ static int vfs_create(const char *path, uint32_t mode, vfs_node_t **out)
 {
     const char *name;
     size_t length;
-    vfs_node_t *dir;
-    int ret = vfs_lookup_parent(path, &dir, &name, &length);
-    if (ret < 0)
-        return ret;
+    vfs_node_t *dir release_with(vfs_node_put_ref) = NULL;
+    return_on_error(vfs_lookup_parent(path, &dir, &name, &length));
 
     if (dir->ops->create == NULL)
-    {
-        vfs_node_put(dir);
         return -EROFS;
-    }
 
     // The new node holds its own reference to the parent (its "..")
-    ret = dir->ops->create(dir, name, length, mode & 07777, out);
-    vfs_node_put(dir);
-    return ret;
+    return dir->ops->create(dir, name, length, mode & 07777, out);
 }
 
 int vfs_unlink(const char *path)
@@ -764,51 +743,35 @@ int vfs_unlink(const char *path)
     size_t end = strlen(path);
     if (end > 1 && path[end - 1] == '/')
     {
-        vfs_node_t *node;
-        int ret = vfs_lookup(path, &node);
-        if (ret < 0)
-            return ret;
-        vfs_node_put(node);
+        vfs_node_t *node release_with(vfs_node_put_ref) = NULL;
+        return_on_error(vfs_lookup(path, &node));
         return -EISDIR;
     }
 
     const char *name;
     size_t length;
-    vfs_node_t *dir;
-    int ret = vfs_lookup_parent(path, &dir, &name, &length);
-    if (ret < 0)
-        return ret;
+    vfs_node_t *dir release_with(vfs_node_put_ref) = NULL;
+    return_on_error(vfs_lookup_parent(path, &dir, &name, &length));
 
-    ret = dir->ops->unlink != NULL ? dir->ops->unlink(dir, name, length) : -EROFS;
-    vfs_node_put(dir);
-    return ret;
+    return dir->ops->unlink != NULL ? dir->ops->unlink(dir, name, length) : -EROFS;
 }
 
 int vfs_mkdir(const char *path, uint32_t mode)
 {
-    vfs_node_t *node;
+    vfs_node_t *node release_with(vfs_node_put_ref) = NULL;
     if (vfs_lookup(path, &node) == 0)
-    {
-        vfs_node_put(node);
         return -EEXIST;
-    }
 
-    char *trimmed = vfs_path_trimmed(path);
+    char *trimmed release_with(kfree_ref) = vfs_path_trimmed(path);
     if (trimmed == NULL)
         return -ENOMEM;
 
-    vfs_node_t *dir;
+    vfs_node_t *dir release_with(vfs_node_put_ref) = NULL;
     const char *name;
     size_t length;
-    int ret = vfs_lookup_parent(trimmed, &dir, &name, &length);
-    if (ret == 0)
-    {
-        ret = dir->ops->mkdir != NULL ? dir->ops->mkdir(dir, name, length, mode & 07777) : -EROFS;
-        vfs_node_put(dir);
-    }
+    return_on_error(vfs_lookup_parent(trimmed, &dir, &name, &length));
 
-    kfree(trimmed);
-    return ret;
+    return dir->ops->mkdir != NULL ? dir->ops->mkdir(dir, name, length, mode & 07777) : -EROFS;
 }
 
 int vfs_symlink(const char *target, const char *path)
@@ -818,12 +781,9 @@ int vfs_symlink(const char *target, const char *path)
 
     // A taken name is -EEXIST before anything else, even on a read-only file system, as in
     // Linux; not following, so a dangling link's name is taken too
-    vfs_node_t *existing;
+    vfs_node_t *existing release_with(vfs_node_put_ref) = NULL;
     if (vfs_lookup_link(path, &existing) == 0)
-    {
-        vfs_node_put(existing);
         return -EEXIST;
-    }
 
     // "name/": a symlink is never a directory (Linux's answer)
     if (path[strlen(path) - 1] == '/')
@@ -851,46 +811,37 @@ int vfs_symlink(const char *target, const char *path)
  */
 static bool vfs_is_mount_point(const char *path)
 {
-    vfs_node_t *node;
+    vfs_node_t *node release_with(vfs_node_put_ref) = NULL;
     if (vfs_lookup(path, &node) < 0)
         return false;
 
-    bool mounted = node->mount_point != NULL;
-    vfs_node_put(node);
-    return mounted;
+    return node->mount_point != NULL;
 }
 
 int vfs_rmdir(const char *path)
 {
-    char *trimmed = vfs_path_trimmed(path);
+    char *trimmed release_with(kfree_ref) = vfs_path_trimmed(path);
     if (trimmed == NULL)
         return -ENOMEM;
 
-    vfs_node_t *dir;
+    vfs_node_t *dir release_with(vfs_node_put_ref) = NULL;
     const char *name;
     size_t length;
 
-    int ret = strcmp(trimmed, "/") == 0 ? -EBUSY : 0;
-    if (ret == 0)
-        ret = vfs_lookup_parent(trimmed, &dir, &name, &length);
-    if (ret == 0)
-    {
-        if (length == 1 && name[0] == '.')
-            ret = -EINVAL;
-        else if (length == 2 && name[0] == '.' && name[1] == '.')
-            ret = -ENOTEMPTY;
-        else if (dir->ops->rmdir == NULL)
-            ret = -EROFS;
-        else if (vfs_is_mount_point(trimmed))
-            ret = -EBUSY;
-        else
-            ret = dir->ops->rmdir(dir, name, length);
+    if (strcmp(trimmed, "/") == 0)
+        return -EBUSY;
 
-        vfs_node_put(dir);
-    }
+    return_on_error(vfs_lookup_parent(trimmed, &dir, &name, &length));
+    if (length == 1 && name[0] == '.')
+        return -EINVAL;
+    else if (length == 2 && name[0] == '.' && name[1] == '.')
+        return -ENOTEMPTY;
+    else if (dir->ops->rmdir == NULL)
+        return -EROFS;
+    else if (vfs_is_mount_point(trimmed))
+        return -EBUSY;
 
-    kfree(trimmed);
-    return ret;
+    return dir->ops->rmdir(dir, name, length);
 }
 
 static bool vfs_name_is_dots(const char *name, size_t length)
@@ -906,57 +857,41 @@ int vfs_rename(const char *old_path, const char *new_path)
 
     bool slash = old_path[old_end - 1] == '/' || new_path[new_end - 1] == '/';
 
-    char *old_trimmed = vfs_path_trimmed(old_path);
-    char *new_trimmed = vfs_path_trimmed(new_path);
-    vfs_node_t *old_dir = NULL, *new_dir = NULL;
+    char *old_trimmed release_with(kfree_ref) = vfs_path_trimmed(old_path);
+    char *new_trimmed release_with(kfree_ref) = vfs_path_trimmed(new_path);
+    vfs_node_t *old_dir release_with(vfs_node_put_ref) = NULL;
+    vfs_node_t *new_dir release_with(vfs_node_put_ref) = NULL;
     const char *old_name, *new_name;
     size_t old_length, new_length;
-    int ret = 0;
 
     if (old_trimmed == NULL || new_trimmed == NULL)
-        ret = -ENOMEM;
+        return -ENOMEM;
     else if (strcmp(old_trimmed, "/") == 0 || strcmp(new_trimmed, "/") == 0)
-        ret = -EBUSY;
+        return -EBUSY;
 
     // A trailing '/' promises a directory: old must be one
-    if (ret == 0 && slash)
+    if (slash)
     {
-        vfs_node_t *node;
-        ret = vfs_lookup(old_trimmed, &node);
-        if (ret == 0)
-        {
-            if (node->type != VFS_DIRECTORY)
-                ret = -ENOTDIR;
-            vfs_node_put(node);
-        }
+        vfs_node_t *node release_with(vfs_node_put_ref) = NULL;
+        return_on_error(vfs_lookup(old_trimmed, &node));
+
+        if (node->type != VFS_DIRECTORY)
+            return -ENOTDIR;
     }
 
-    if (ret == 0)
-        ret = vfs_lookup_parent(old_trimmed, &old_dir, &old_name, &old_length);
-    if (ret == 0)
-        ret = vfs_lookup_parent(new_trimmed, &new_dir, &new_name, &new_length);
+    return_on_error(vfs_lookup_parent(old_trimmed, &old_dir, &old_name, &old_length));
+    return_on_error(vfs_lookup_parent(new_trimmed, &new_dir, &new_name, &new_length));
 
-    if (ret == 0)
-    {
-        if (vfs_name_is_dots(old_name, old_length) || vfs_name_is_dots(new_name, new_length))
-            ret = -EBUSY;
-        else if (old_dir->dev != new_dir->dev)
-            ret = -EXDEV;
-        else if (old_dir->ops->rename == NULL)
-            ret = -EROFS;
-        else if (vfs_is_mount_point(old_trimmed) || vfs_is_mount_point(new_trimmed))
-            ret = -EBUSY;
-        else
-            ret = old_dir->ops->rename(old_dir, old_name, old_length, new_dir, new_name, new_length);
-    }
+    if (vfs_name_is_dots(old_name, old_length) || vfs_name_is_dots(new_name, new_length))
+        return -EBUSY;
+    else if (old_dir->dev != new_dir->dev)
+        return -EXDEV;
+    else if (old_dir->ops->rename == NULL)
+        return -EROFS;
+    else if (vfs_is_mount_point(old_trimmed) || vfs_is_mount_point(new_trimmed))
+        return -EBUSY;
 
-    if (new_dir != NULL)
-        vfs_node_put(new_dir);
-    if (old_dir != NULL)
-        vfs_node_put(old_dir);
-    kfree(new_trimmed);
-    kfree(old_trimmed);
-    return ret;
+    return old_dir->ops->rename(old_dir, old_name, old_length, new_dir, new_name, new_length);
 }
 
 int vfs_open(const char *path, int flags, uint32_t mode, file_t **out)
