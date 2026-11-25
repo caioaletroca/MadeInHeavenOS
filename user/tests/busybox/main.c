@@ -1,6 +1,7 @@
 #include <fcntl.h>
 #include <spawn.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <test.h>
@@ -218,6 +219,67 @@ static void check(const busybox_case_t *c, int by_name)
     CHECK(status == c->status && output_ok);
 }
 
+// The permissions (with the set-id and sticky bits) of path itself, or -1
+static int permissions(const char *path)
+{
+    struct stat st;
+    return lstat(path, &st) == 0 ? (int)(st.st_mode & 07777) : -1;
+}
+
+// Runs one applet that must succeed and print nothing
+#define APPLET(...) check(&(busybox_case_t){{__VA_ARGS__}, NULL, "", 0, NULL}, 0)
+
+/*
+ * The applets that change or copy permissions, checked with stat(): chmod (a symbolic mode
+ * asks umask: without one "+x" did nothing), cp -p (utimes, chown, chmod), cp -R (the
+ * directories' modes come from the umask too) and -R -p, with a link in it (lchown), and
+ * ash's umask. The umask is init's 022, inherited through every fork and exec.
+ */
+static void check_modes(void)
+{
+#define MODES "/mnt/modes"
+    struct stat st;
+    APPLET("mkdir", "-p", MODES "/a/b");
+    CHECK(permissions(MODES) == 0755 && permissions(MODES "/a/b") == 0755);
+    APPLET("sh", "-c", "echo x > " MODES "/a/f");
+    CHECK(permissions(MODES "/a/f") == 0644);
+
+    APPLET("chmod", "600", MODES "/a/f");
+    CHECK(permissions(MODES "/a/f") == 0600);
+    APPLET("chmod", "+x", MODES "/a/f");
+    CHECK(permissions(MODES "/a/f") == 0711);
+    APPLET("chmod", "g+w,o-x,u=rw", MODES "/a/f");
+    CHECK(permissions(MODES "/a/f") == 0630);
+
+    // cp: the source's mode through the umask, the time now; cp -p: everything
+    APPLET("chmod", "777", MODES "/a/f");
+    struct timespec old[2] = {{1000000000, 0}, {1000000000, 0}};
+    CHECK(utimensat(AT_FDCWD, MODES "/a/f", old, 0) == 0 && chown(MODES "/a/f", 30, 40) == 0);
+    APPLET("cp", MODES "/a/f", MODES "/plain");
+    CHECK(stat(MODES "/plain", &st) == 0 && (st.st_mode & 07777) == 0755 && st.st_mtime > 1000000000);
+    CHECK(st.st_uid == 0 && st.st_gid == 0);
+    APPLET("cp", "-p", MODES "/a/f", MODES "/kept");
+    CHECK(stat(MODES "/kept", &st) == 0 && (st.st_mode & 07777) == 0777 && st.st_mtime == 1000000000);
+    CHECK(st.st_uid == 30 && st.st_gid == 40);
+
+    // Directories, with a link in one
+    APPLET("ln", "-s", "f", MODES "/a/link");
+    CHECK(lchown(MODES "/a/link", 50, 60) == 0);
+    APPLET("chmod", "770", MODES "/a/b");
+    APPLET("cp", "-R", MODES "/a", MODES "/copy");
+    CHECK(permissions(MODES "/copy") == 0755 && permissions(MODES "/copy/b") == 0750);
+    APPLET("cp", "-R", "-p", MODES "/a", MODES "/same");
+    CHECK(permissions(MODES "/same") == 0755 && permissions(MODES "/same/b") == 0770);
+    CHECK(lstat(MODES "/same/link", &st) == 0 && S_ISLNK(st.st_mode) && st.st_uid == 50 && st.st_gid == 60);
+
+    check(&(busybox_case_t){{"sh", "-c", "umask; umask 077; echo x > " MODES "/private"}, NULL, "0022\n", 0, NULL}, 0);
+    CHECK(permissions(MODES "/private") == 0600);
+
+    APPLET("rm", "-r", "-f", MODES);
+    CHECK(permissions(MODES) == -1);
+#undef MODES
+}
+
 int main(void)
 {
     unsigned int parked = 0;
@@ -231,6 +293,8 @@ int main(void)
 
     for (size_t i = 0; i < sizeof(named_cases) / sizeof(named_cases[0]); i++)
         check(&named_cases[i], 1);
+
+    check_modes();
 
     if (parked > 0)
         printf("busybox: %u cases parked until their calls land\n", parked);

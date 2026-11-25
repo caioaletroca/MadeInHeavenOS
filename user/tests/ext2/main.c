@@ -1,6 +1,7 @@
 #define _GNU_SOURCE // AT_EMPTY_PATH is a Linux extension: <fcntl.h> shows it only with this
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -15,7 +16,7 @@
  * stat, reads through open/lseek/read (big.txt across direct, single and
  * double indirect blocks, the sparse file's hole), overwrites in place,
  * creating and removing names, renames, setting times, symlinks (followed,
- * read and made), and what is refused.
+ * read and made), permissions, owners and the umask, and what is refused.
  */
 
 #define MNT "/mnt"
@@ -991,6 +992,173 @@ static void test_make_symlinks(void)
 #undef GROW
 }
 
+// The permissions (with the set-id and sticky bits) of path itself, or -1
+static int permissions(const char *path)
+{
+    struct stat st;
+    return lstat(path, &st) == 0 ? (int)(st.st_mode & 07777) : -1;
+}
+
+static int owned_by(const char *path, uid_t uid, gid_t gid)
+{
+    struct stat st;
+    return lstat(path, &st) == 0 && st.st_uid == uid && st.st_gid == gid;
+}
+
+#define PF MNT "/grow/perm"
+#define PL MNT "/grow/permlink"
+#define PD MNT "/grow/permdir"
+
+/*
+ * chmod and its family, in grow/: every permission bit, the type bits ignored, ctime set
+ * and mtime left, an open fd (fchmod), a link followed (its own mode can't change:
+ * EOPNOTSUPP), a directory; then the refusals.
+ */
+static void test_chmod(void)
+{
+    struct stat st;
+    make_file(PF, "x");
+    CHECK(permissions(PF) == 0644);
+
+    struct timespec old[2] = {{1000000000, 0}, {1000000000, 0}};
+    CHECK(utimensat(AT_FDCWD, PF, old, 0) == 0);
+    time_t before = time(NULL);
+    CHECK(chmod(PF, 07777) == 0 && permissions(PF) == 07777);
+    CHECK(stat(PF, &st) == 0 && st.st_ctime >= before && st.st_mtime == 1000000000);
+    CHECK(chmod(PF, S_IFDIR) == 0); // only the permissions are taken
+    CHECK(stat(PF, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 07777) == 0);
+
+    int fd = open(PF, O_RDONLY);
+    CHECK(fd >= 0);
+    CHECK(fchmod(fd, 0751) == 0 && fstat(fd, &st) == 0 && (st.st_mode & 07777) == 0751);
+    close(fd);
+    CHECK(permissions(PF) == 0751);
+    CHECK(fchmodat(AT_FDCWD, PF, 0640, 0) == 0 && permissions(PF) == 0640);
+    CHECK(fchmodat(AT_FDCWD, PF, 0604, AT_SYMLINK_NOFOLLOW) == 0 && permissions(PF) == 0604); // not a link
+
+    // A link: followed, or refused
+    CHECK(symlink("perm", PL) == 0);
+    CHECK(chmod(PL, 0660) == 0 && permissions(PF) == 0660 && permissions(PL) == 0777);
+    errno = 0;
+    CHECK(fchmodat(AT_FDCWD, PL, 0600, AT_SYMLINK_NOFOLLOW) == -1 && errno == EOPNOTSUPP);
+    CHECK(permissions(PF) == 0660 && permissions(PL) == 0777);
+
+    CHECK(mkdir(PD, 0700) == 0 && chmod(PD, 01777) == 0 && permissions(PD) == 01777);
+    CHECK(stat(PD, &st) == 0 && S_ISDIR(st.st_mode));
+
+    errno = 0;
+    CHECK(chmod(MNT "/grow/nope", 0600) == -1 && errno == ENOENT);
+    errno = 0;
+    CHECK(chmod("", 0600) == -1 && errno == ENOENT);
+    errno = 0;
+    CHECK(chmod(PF "/x", 0600) == -1 && errno == ENOTDIR);
+    errno = 0;
+    CHECK(chmod((const char *)8, 0600) == -1 && errno == EFAULT);
+    errno = 0;
+    CHECK(fchmod(99, 0600) == -1 && errno == EBADF);
+    errno = 0;
+    CHECK(fchmodat(AT_FDCWD, PF, 0600, 0x8000) == -1 && errno == EINVAL);
+    if (!test_root_on_disk())
+    {
+        errno = 0;
+        CHECK(chmod("/usr/tests/ext2", 0600) == -1 && errno == EROFS); // the initrd
+    }
+    CHECK(permissions(PF) == 0660);
+
+    CHECK(unlink(PL) == 0 && unlink(PF) == 0 && rmdir(PD) == 0);
+}
+
+/*
+ * chown and its family, in grow/: ids past 16 bits (ext2 keeps the halves apart), -1
+ * leaving one, an open fd, a link followed (chown) or changed itself (lchown); a file's
+ * set-id bits cleared (set-group-id only with group execute), a directory's kept. "owned"
+ * stays, for debugfs: 100000:200000, 0751.
+ */
+static void test_chown(void)
+{
+    struct stat st;
+    char target[8];
+    make_file(PF, "x");
+    CHECK(owned_by(PF, 0, 0));
+
+    time_t before = time(NULL);
+    CHECK(chown(PF, 100000, 200000) == 0 && owned_by(PF, 100000, 200000));
+    CHECK(stat(PF, &st) == 0 && st.st_ctime >= before && (st.st_mode & 07777) == 0644);
+    CHECK(chown(PF, (uid_t)-1, 7) == 0 && owned_by(PF, 100000, 7));
+    CHECK(chown(PF, 5, (gid_t)-1) == 0 && owned_by(PF, 5, 7));
+    CHECK(chown(PF, (uid_t)-1, (gid_t)-1) == 0 && owned_by(PF, 5, 7));
+
+    int fd = open(PF, O_RDONLY);
+    CHECK(fd >= 0);
+    CHECK(fchown(fd, 8, 9) == 0 && fstat(fd, &st) == 0 && st.st_uid == 8 && st.st_gid == 9);
+    CHECK(fchownat(fd, "", 10, 11, AT_EMPTY_PATH) == 0);
+    close(fd);
+    CHECK(owned_by(PF, 10, 11));
+
+    CHECK(symlink("perm", PL) == 0);
+    CHECK(chown(PL, 12, 13) == 0 && owned_by(PF, 12, 13) && owned_by(PL, 0, 0));
+    CHECK(lchown(PL, 14, 15) == 0 && owned_by(PF, 12, 13) && owned_by(PL, 14, 15));
+    CHECK(permissions(PL) == 0777 && readlink(PL, target, sizeof(target)) == 4); // still the same link
+
+    // Set-id bits
+    CHECK(chmod(PF, 06755) == 0 && chown(PF, 1, 1) == 0 && permissions(PF) == 0755);
+    CHECK(chmod(PF, 06744) == 0 && chown(PF, (uid_t)-1, 2) == 0 && permissions(PF) == 02744);
+    CHECK(mkdir(PD, 0755) == 0 && chmod(PD, 06755) == 0);
+    CHECK(chown(PD, 3, 4) == 0 && owned_by(PD, 3, 4) && permissions(PD) == 06755);
+
+    errno = 0;
+    CHECK(chown(MNT "/grow/nope", 0, 0) == -1 && errno == ENOENT);
+    errno = 0;
+    CHECK(fchown(99, 0, 0) == -1 && errno == EBADF);
+    errno = 0;
+    CHECK(fchownat(AT_FDCWD, PF, 0, 0, 0x8000) == -1 && errno == EINVAL);
+    errno = 0;
+    CHECK(chown((const char *)8, 0, 0) == -1 && errno == EFAULT);
+    CHECK(owned_by(PF, 1, 2));
+
+    CHECK(unlink(PL) == 0 && unlink(PF) == 0 && rmdir(PD) == 0);
+
+    make_file(MNT "/grow/owned", "owned\n");
+    CHECK(chown(MNT "/grow/owned", 100000, 200000) == 0 && chmod(MNT "/grow/owned", 0751) == 0);
+}
+
+/*
+ * umask: init's 022 reaches here (through fork and exec), it applies to open and mkdir and
+ * not to symlink, only its permission bits count, and a forked child gets a copy of its own.
+ */
+static void test_umask(void)
+{
+    CHECK(umask(027) == 022);
+    int fd = open(PF, O_WRONLY | O_CREAT | O_EXCL, 0666);
+    CHECK(fd >= 0);
+    close(fd);
+    CHECK(mkdir(PD, 0777) == 0 && symlink("perm", PL) == 0);
+    CHECK(permissions(PF) == 0640 && permissions(PD) == 0750 && permissions(PL) == 0777);
+    CHECK(chmod(PF, 0666) == 0 && permissions(PF) == 0666); // chmod doesn't use it
+    CHECK(unlink(PF) == 0 && rmdir(PD) == 0 && unlink(PL) == 0);
+
+    CHECK(umask(0) == 027);
+    fd = open(PF, O_WRONLY | O_CREAT | O_EXCL, 0666);
+    CHECK(fd >= 0);
+    close(fd);
+    CHECK(mkdir(PD, 0777) == 0);
+    CHECK(permissions(PF) == 0666 && permissions(PD) == 0777);
+    CHECK(unlink(PF) == 0 && rmdir(PD) == 0);
+
+    CHECK(umask(01077) == 0 && umask(07) == 077);
+
+    int status;
+    pid_t pid = fork();
+    if (pid == 0)
+        _exit(umask(077) == 07 ? 0 : 1);
+    CHECK(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(umask(022) == 07);
+}
+
+#undef PF
+#undef PL
+#undef PD
+
 static void test_refusals(void)
 {
     char buffer[64];
@@ -1036,6 +1204,9 @@ int main(void)
     test_utimes();
     test_symlinks();
     test_make_symlinks();
+    test_chmod();
+    test_chown();
+    test_umask();
     test_refusals();
 
     // Every fd and stream was closed: the next open gets fd 3 again
