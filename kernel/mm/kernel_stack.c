@@ -92,3 +92,14 @@ void kernel_stack_free(void *stack)
     stack_pages_free(address, KERNEL_STACK_PAGES);
     slot_give_back(slot);
 }
+
+bool kernel_stack_is_guard(uintptr_t address)
+{
+    const uintptr_t end = KERNEL_STACK_AREA_BASE + (uintptr_t)KERNEL_STACK_SLOTS * KERNEL_STACK_SLOT_SIZE;
+
+    if (address < KERNEL_STACK_AREA_BASE || address >= end)
+        return false;
+
+    // Each slot starts with its guard page
+    return (address - KERNEL_STACK_AREA_BASE) % KERNEL_STACK_SLOT_SIZE < PAGE_SIZE;
+}

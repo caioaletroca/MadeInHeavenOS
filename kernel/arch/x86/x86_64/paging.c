@@ -16,9 +16,6 @@
 
 extern page_table_t page_table_l4;
 
-#define fault_address_get(virt) \
-    __asm__ __volatile__("mov %%cr2, %0" : "=r"(virt));
-
 #define P1_INDEX_SHIFT 12
 #define P2_INDEX_SHIFT 21
 #define P3_INDEX_SHIFT 30
@@ -278,8 +275,7 @@ static page_table_entry_t *page_entry_find(page_table_t *root, uintptr_t virtual
 
 static void page_fault_handler(isr_context_t *regs)
 {
-    uintptr_t virtual_address;
-    fault_address_get(virtual_address);
+    uintptr_t virtual_address = fault_address_read();
     uint64_t error_code = regs->info & 0xFFFFFFFF;
 
     if (isr_from_user(regs))
@@ -295,9 +291,9 @@ static void page_fault_handler(isr_context_t *regs)
 
         log_info("user page fault: %s %s at %p (thread %u, rip %p)\n",
                  (error_code & 0x10) ? "exec" : (error_code & 0x2) ? "write"
-                                                                  : "read",
-                (error_code & 0x1) ? "protection violation" : "not present",
-                (void *)virtual_address, scheduler_current()->id, (void *)regs->rip);
+                                                                   : "read",
+                 (error_code & 0x1) ? "protection violation" : "not present",
+                 (void *)virtual_address, scheduler_current()->id, (void *)regs->rip);
         signal_force(SIGSEGV);
         return;
     }

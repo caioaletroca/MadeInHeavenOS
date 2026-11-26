@@ -53,4 +53,14 @@ static inline void msr_write(uint32_t msr, uint64_t value)
     __asm__ __volatile__("wrmsr" ::"c"(msr), "a"((uint32_t)value), "d"((uint32_t)(value >> 32)) : "memory");
 }
 
+/**
+ * @brief The address the last page fault could not reach (CR2).
+ */
+static inline uintptr_t fault_address_read(void)
+{
+    uintptr_t address;
+    __asm__ __volatile__("mov %%cr2, %0" : "=r"(address));
+    return address;
+}
+
 #endif // _ARCH_X86_CPU_H_

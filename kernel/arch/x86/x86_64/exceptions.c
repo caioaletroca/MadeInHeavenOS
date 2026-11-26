@@ -1,6 +1,9 @@
 #include <panic.h>
 #include <x86/exceptions.h>
 #include <x86/isr.h>
+#include <x86/cpu.h>
+#include <x86/vectors.h>
+#include <mm/kernel_stack.h>
 #include <sched/scheduler.h>
 #include <sched/process.h>
 #include <logger.h>
@@ -92,6 +95,28 @@ static void exception_user_handler(isr_context_t *regs, uint8_t int_no)
 }
 
 /**
+ * Panics with a clear message when a double fault comes from a kernel stack overflow: the
+ * page fault before it hit a guard page (its address is still in CR2). Returns otherwise.
+ * Runs on the double fault's own stack (the IST), as the thread's one is unusable.
+ *
+ * @param regs The ISR context.
+ */
+static void double_fault_check(const isr_context_t *regs)
+{
+    uintptr_t address = fault_address_read();
+    if (!kernel_stack_is_guard(address))
+        return;
+
+    thread_t *thread = scheduler_current();
+    uintptr_t stack = thread != NULL ? (uintptr_t)thread->stack : 0;
+
+    panic("Kernel stack overflow: thread %u ran into the guard page at %p\n"
+          "\trip: %p, rsp: %p, stack: %p to %p",
+          thread != NULL ? thread->id : 0, (void *)address,
+          (void *)regs->rip, (void *)regs->rsp, (void *)stack, (void *)(stack + KERNEL_STACK_SIZE));
+}
+
+/**
  * Handle all exceptions.
  *
  * @param regs The ISR context.
@@ -102,6 +127,9 @@ static void exception_handler(isr_context_t *regs)
 
     if (int_no < 32)
     {
+        if (int_no == VECTOR_EXCEPTION_DOUBLE_FAULT)
+            double_fault_check(regs);
+
         if (isr_from_user(regs) && !exception_is_fatal(int_no))
         {
             exception_user_handler(regs, int_no);
