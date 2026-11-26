@@ -124,6 +124,8 @@ long syscall_dispatch(unsigned long number, unsigned long arg0, unsigned long ar
         return sys_fchownat((int)arg0, (uintptr_t)arg1, (uint32_t)arg2, (uint32_t)arg3, (int)arg4);
     case SYS_UMASK:
         return sys_umask((uint32_t)arg0);
+    case SYS_GETTID:
+        return sys_gettid();
     default:
         return -ENOSYS;
     }

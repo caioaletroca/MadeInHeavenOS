@@ -276,6 +276,17 @@ long sys_getppid(void)
 }
 
 /**
+ * The calling thread's id: unique among every thread alive, never 0. getpid is the same for
+ * every thread of a process; this is not.
+ *
+ * @return The calling thread's id.
+ */
+long sys_gettid(void)
+{
+    return scheduler_current()->id;
+}
+
+/**
  * getuid: the real user id of the calling process (who started it). Never fails.
  *
  * @return The real user id; 0 is root.

@@ -90,7 +90,8 @@ typedef struct process
     unsigned int refs;
     spinlock_t lock;
     struct address_space *space;
-    struct thread *thread;
+    list_t threads;            // thread_t.process_link: every thread still running. Protected by lock.
+    unsigned int thread_count; // length of threads. Protected by lock.
 
     process_state_t state;
     int exit_status;

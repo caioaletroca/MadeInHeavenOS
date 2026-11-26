@@ -57,6 +57,7 @@ typedef struct thread
 
     list_t run_link;
     list_t timeout_link; // in the timeout queue during a timed wait; else points at itself
+    list_t process_link; // user threads: in process->threads until thread_exit
 } thread_t;
 
 /**

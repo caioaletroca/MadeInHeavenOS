@@ -41,7 +41,7 @@ void signal_send(process_t *p, int signal)
 
     guard(spinlock, &p->lock);
 
-    // p->thread is gone once the process exited: state is set under this lock
+    // Its threads are gone once the process exited: state is set under this lock
     if (p->state == PROCESS_EXITED)
         return;
 
@@ -69,9 +69,21 @@ void signal_send(process_t *p, int signal)
 
     p->signals.pending |= bit;
 
-    // NULL while the process is being created
-    if ((p->signals.blocked & bit) == 0 && p->thread != NULL && p->thread->interruptible)
-        scheduler_wake(p->thread);
+    if ((p->signals.blocked & bit) != 0)
+        return;
+
+    // Any one thread can take it: wake the first one asleep in an interruptible sleep. None while
+    // the process is being created; a running thread sees it on its way back to user space
+    list_t *pos;
+    list_for_each(pos, &p->threads)
+    {
+        thread_t *thread = list_container(pos, thread_t, process_link);
+        if (thread->interruptible)
+        {
+            scheduler_wake(thread);
+            return;
+        }
+    }
 }
 
 void signal_force(int signal)

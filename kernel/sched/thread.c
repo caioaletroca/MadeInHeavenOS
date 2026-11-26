@@ -77,6 +77,7 @@ static void thread_setup(thread_t *thread, void *stack, size_t stack_size, void 
     thread->space = NULL;
     list_init(&thread->run_link);
     list_init(&thread->timeout_link);
+    list_init(&thread->process_link);
 }
 
 void thread_start(void)
@@ -158,6 +159,15 @@ static thread_t *thread_user_add(process_t *process, thread_t *thread, void *sta
     thread->process = process;
     thread->space = process->space;
 
+    // Every thread holds a reference to its process (the reaper drops it), and is
+    // on its list before it can run
+    scoped_guard(spinlock, &process->lock)
+    {
+        process->refs++;
+        list_insert_before(&process->threads, &thread->process_link);
+        process->thread_count++;
+    }
+
     if (scheduler_add(thread) != 0)
         panic("thread_user_add: new thread rejected by the scheduler\n");
 
@@ -209,6 +219,16 @@ __attribute__((noreturn)) void thread_exit(void)
 
     thread_t *self = scheduler_current();
     self->state = THREAD_TERMINATED;
+
+    // Off its process's list: a signal must not wake a thread that is gone
+    if (self->process != NULL)
+    {
+        scoped_guard(spinlock, &self->process->lock)
+        {
+            list_remove(&self->process_link);
+            self->process->thread_count--;
+        }
+    }
 
     if (self->flags & THREAD_FLAG_OWNED)
     {

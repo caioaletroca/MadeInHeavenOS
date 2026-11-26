@@ -88,6 +88,7 @@ process_t *process_create(address_space_t *space)
     p->tree.parent = NULL;
     p->tree.group = p->pid;
     p->tree.session = p->pid;
+    list_init(&p->threads);
     list_init(&p->tree.children);
     list_init(&p->tree.sibling);
     wait_queue_init(&p->waiters);
@@ -339,19 +340,7 @@ int process_start(process_t *p, uintptr_t entry, uintptr_t user_stack)
     if (p == NULL)
         return -1;
 
-    scoped_guard(spinlock, &p->lock)
-    {
-        p->refs++;
-    }
-
-    p->thread = thread_create_user(p, entry, user_stack);
-    if (p->thread == NULL)
-    {
-        process_release(p);
-        return -1;
-    }
-
-    return 0;
+    return thread_create_user(p, entry, user_stack) != NULL ? 0 : -1;
 }
 
 int process_start_fork(process_t *p, thread_t *parent)
@@ -359,19 +348,7 @@ int process_start_fork(process_t *p, thread_t *parent)
     if (p == NULL)
         return -1;
 
-    scoped_guard(spinlock, &p->lock)
-    {
-        p->refs++;
-    }
-
-    p->thread = thread_create_fork(p, parent);
-    if (p->thread == NULL)
-    {
-        process_release(p);
-        return -1;
-    }
-
-    return 0;
+    return thread_create_fork(p, parent) != NULL ? 0 : -1;
 }
 
 void process_files_inherit(process_t *child, process_t *parent)

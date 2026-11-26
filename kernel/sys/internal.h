@@ -68,6 +68,7 @@ long sys_exec(uintptr_t path, uintptr_t argv, uintptr_t envp);
 long sys_wait(long pid, uintptr_t status, int options);
 long sys_getpid(void);
 long sys_getppid(void);
+long sys_gettid(void);
 long sys_getuid(void);
 long sys_geteuid(void);
 long sys_getgid(void);
