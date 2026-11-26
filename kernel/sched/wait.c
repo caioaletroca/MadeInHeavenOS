@@ -1,8 +1,20 @@
 #include <sched/wait.h>
 #include <sched/scheduler.h>
 #include <sched/signal.h>
+#include <sched/process.h>
 #include <asm/irq_flags.h>
 #include <mihos/errno.h>
+
+/**
+ * Whether an interruptible sleep ends: a signal to take, or the thread must end.
+ *
+ * @param self The calling thread.
+ * @return true if it ends (the sleep returns -EINTR).
+ */
+static bool sleep_interrupted(thread_t *self)
+{
+    return signal_pending(self->process) || process_thread_must_end(self);
+}
 
 void wait_queue_init(wait_queue_t *queue)
 {
@@ -20,28 +32,28 @@ int wait_queue_sleep_interruptible(wait_queue_t *queue, spinlock_t *lock)
 {
     thread_t *self = scheduler_current();
 
-    if (signal_pending(self->process))
+    if (sleep_interrupted(self))
         return -EINTR;
 
     self->interruptible = true;
     wait_queue_sleep_locked(queue, lock);
     self->interruptible = false;
 
-    return signal_pending(self->process) ? -EINTR : 0;
+    return sleep_interrupted(self) ? -EINTR : 0;
 }
 
 int wait_queue_sleep_interruptible_timeout(wait_queue_t *queue, spinlock_t *lock, uint64_t ticks)
 {
     thread_t *self = scheduler_current();
 
-    if (signal_pending(self->process))
+    if (sleep_interrupted(self))
         return -EINTR;
 
     self->interruptible = true;
     bool woken = wait_queue_sleep_locked_timeout(queue, lock, ticks);
     self->interruptible = false;
 
-    if (signal_pending(self->process))
+    if (sleep_interrupted(self))
         return -EINTR;
 
     return woken ? 0 : -ETIMEDOUT;

@@ -91,6 +91,7 @@ process_t *process_create(address_space_t *space)
     wait_queue_init(&p->waiters);
     wait_queue_init(&p->child_exits);
     wait_queue_init(&p->stop.resume_waiters);
+    wait_queue_init(&p->ending.alone);
     spinlock_init(&p->lock);
     spinlock_init(&p->files.lock);
 
@@ -435,10 +436,74 @@ void process_files_close_on_exec(process_t *p)
     }
 }
 
+bool process_thread_must_end(const thread_t *thread)
+{
+    process_t *p = thread->process;
+
+    // Read without the lock: set once, and checked again at the thread's next return to user
+    // space or sleep
+    return p != NULL && p->ending.requested && p->ending.keeper != thread;
+}
+
+/**
+ * Start ending every thread of p but keeper. Those asleep where a signal would wake them
+ * (read, wait, futex, nanosleep) wake and end now; a stopped process runs again to end; the
+ * others end on their way back to user space (every switch to a thread passes signal_deliver).
+ *
+ * @param p The process, whose lock the caller holds.
+ * @param keeper The thread that stays (exec's caller), or NULL when the whole process ends.
+ * @return false if another exit or exec already started it: that one wins, and the caller
+ *         must end too.
+ */
+static bool process_ending_start_locked(process_t *p, thread_t *keeper)
+{
+    if (p->ending.requested)
+        return false;
+
+    p->ending.requested = true;
+    p->ending.keeper = keeper;
+
+    p->stop.stopped = false;
+    wait_queue_wake_all(&p->stop.resume_waiters);
+
+    list_t *pos;
+    list_for_each(pos, &p->threads)
+    {
+        thread_t *thread = list_container(pos, thread_t, process_link);
+        if (thread->interruptible)
+            scheduler_wake(thread);
+    }
+
+    return true;
+}
+
 void process_exec(address_space_t *space, uintptr_t entry, uintptr_t user_stack)
 {
     thread_t *thread = scheduler_current();
     process_t *p = thread->process;
+
+    // The other threads end first: they run the old program, whose memory goes below
+    bool stays;
+    scoped_guard(spinlock, &p->lock)
+    {
+        stays = process_ending_start_locked(p, thread);
+        if (stays)
+        {
+            // Each thread that ends wakes us once only one is left
+            while (p->thread_count > 1)
+                wait_queue_sleep_locked(&p->ending.alone, &p->lock);
+
+            p->ending.requested = false;
+            p->ending.keeper = NULL;
+        }
+    }
+
+    // Another exit or exec came first: this thread ends with the rest, its program unused
+    if (!stays)
+    {
+        address_space_destroy(space);
+        process_thread_exit(0);
+    }
 
     address_space_t *old = p->space;
     p->space = space;
@@ -588,10 +653,33 @@ uint32_t process_parent_pid(process_t *p)
     return 0; // Unreachable, but required to satisfy the compiler
 }
 
+/**
+ * End the calling process: start ending its other threads, then end this one. The process
+ * itself ends with whichever thread is last.
+ *
+ * @param status The exit status.
+ * @param signal The signal that killed it, or 0 for an exit.
+ */
+static __attribute__((noreturn)) void process_end(int status, int signal)
+{
+    process_t *p = scheduler_current()->process;
+
+    scoped_guard(spinlock, &p->lock)
+    {
+        // The first to end the process sets how it ended
+        if (process_ending_start_locked(p, NULL))
+        {
+            p->exit_status = status;
+            p->killed_by = signal;
+        }
+    }
+
+    process_thread_exit(status);
+}
+
 __attribute__((noreturn)) void process_exit(int status)
 {
-    // Until step 4 ends the other threads first, exit ends the calling thread alone
-    process_thread_exit(status);
+    process_end(status, 0);
 }
 
 __attribute__((noreturn)) void process_thread_exit(int status)
@@ -606,6 +694,10 @@ __attribute__((noreturn)) void process_thread_exit(int status)
     {
         list_remove(&thread->process_link);
         last = --current->thread_count == 0;
+
+        // exec's caller waits to be the only thread left
+        if (current->thread_count == 1)
+            wait_queue_wake_all(&current->ending.alone);
     }
 
     // The others keep the process: only this thread ends
@@ -624,7 +716,9 @@ __attribute__((noreturn)) void process_thread_exit(int status)
 
     scoped_guard(spinlock, &current->lock)
     {
-        current->exit_status = status;
+        // An exit or a fatal signal already set it, for whichever thread ends last
+        if (!current->ending.requested)
+            current->exit_status = status;
         current->state = PROCESS_EXITED;
         wait_queue_wake_all(&current->waiters);
     }
@@ -687,9 +781,7 @@ __attribute__((noreturn)) void process_thread_exit(int status)
 
 __attribute__((noreturn)) void process_exit_signal(int signal)
 {
-    process_t *current = scheduler_current()->process;
-    current->killed_by = signal;
-    process_exit(SIGNAL_EXIT_STATUS(signal));
+    process_end(SIGNAL_EXIT_STATUS(signal), signal);
 }
 
 void process_stop(int signal)

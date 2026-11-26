@@ -61,6 +61,17 @@ typedef struct
 } process_stop_t;
 
 /**
+ * Ending every thread of a process but one: for exit and a fatal signal (none stays), and for
+ * exec (its caller stays). Linux's group exit and de_thread. Protected by lock.
+ */
+typedef struct
+{
+    bool requested;        // the other threads end: now if asleep, else on their way to user space
+    struct thread *keeper; // the thread that stays: exec's caller; NULL when the process ends
+    wait_queue_t alone;    // exec's caller sleeps here until it is the only thread left
+} process_ending_t;
+
+/**
  * Signals sent to the process and what it does with each. Protected by lock.
  */
 typedef struct
@@ -103,6 +114,7 @@ typedef struct process
 
     process_tree_t tree;
     process_stop_t stop;
+    process_ending_t ending;
     process_signals_t signals;
     process_files_t files;
     process_identity_t identity;
@@ -301,18 +313,31 @@ uint32_t process_parent_pid(process_t *p);
 __attribute__((noreturn)) void process_thread_exit(int status);
 
 /**
- * Exit the current process with the given status.
+ * End the calling process with the given status: every one of its threads ends. The first
+ * exit (or fatal signal) sets how the process ended; one that comes while another exit or an
+ * exec is ending the threads ends only the calling thread.
  *
  * @param status The exit status of the process.
  */
 __attribute__((noreturn)) void process_exit(int status);
 
 /**
- * Exit the current process due to the specified signal.
+ * End the calling process because of a signal, as process_exit does: every one of its threads
+ * ends, and its parent's wait sees the signal.
  *
  * @param signal The signal causing the process to exit.
  */
 __attribute__((noreturn)) void process_exit_signal(int signal);
+
+/**
+ * Whether a thread must end because another thread of its process called exit or exec, or
+ * took a fatal signal. Checked on every return to user space and by every interruptible
+ * sleep.
+ *
+ * @param thread The thread.
+ * @return true if it must end now.
+ */
+bool process_thread_must_end(const struct thread *thread);
 
 /**
  * Wait for the specified process to exit and return its exit status.

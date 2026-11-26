@@ -144,8 +144,12 @@ void signal_deliver(void)
     thread_t *thread = scheduler_current();
     process_t *p = thread->process;
 
-    while (signal_pending(p))
+    while (process_thread_must_end(thread) || signal_pending(p))
     {
+        // Another thread called exit or exec, or took a fatal signal: nothing else runs here
+        if (process_thread_must_end(thread))
+            process_thread_exit(0);
+
         // Bit 0 is signal 1
         int signal = __builtin_ctzll(p->signals.pending & ~p->signals.blocked) + 1;
         struct sigaction action = p->signals.actions[signal];
