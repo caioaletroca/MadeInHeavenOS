@@ -32,7 +32,7 @@ static inline physaddr_t kern_to_phys(const void *address)
 {
 	if (address == NULL)
 		return (physaddr_t)NULL;
-	return (physaddr_t)(address - KERNEL_VIRTUAL_ADDRESS);
+	return (physaddr_t)((uintptr_t)address - KERNEL_VIRTUAL_ADDRESS);
 }
 
 #endif

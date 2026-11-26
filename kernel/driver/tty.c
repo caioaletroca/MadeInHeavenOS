@@ -100,7 +100,7 @@ size_t tty_write(const void *str, size_t n)
     return n;
 }
 
-void tty_init()
+void tty_init(void)
 {
     utf8_remaining = 0;
     screen_init(&scr);

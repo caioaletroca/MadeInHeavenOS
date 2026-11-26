@@ -1,3 +1,4 @@
+#include <init.h>
 #include <exec/exec.h>
 #include <sched/process.h>
 #include <driver/console.h>

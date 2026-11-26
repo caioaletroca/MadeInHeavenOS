@@ -1,3 +1,4 @@
+#include <kmain.h>
 #include <arch/arch.h>
 #include <asm/cpu.h>
 #include <asm/irq_flags.h>

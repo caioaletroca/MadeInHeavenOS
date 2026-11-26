@@ -40,7 +40,7 @@ void idt_load()
  * @param offset Address of the ISR
  * @param flags Entry flags
  */
-void idt_entry_init(unsigned int i, uint64_t offset, uint8_t flags)
+static void idt_entry_init(unsigned int i, uint64_t offset, uint8_t flags)
 {
 	idt_entries[i].low_offset = (uint64_t)offset & 0xFFFF;
 	idt_entries[i].selector = KERNEL_CODE_SELECTOR;

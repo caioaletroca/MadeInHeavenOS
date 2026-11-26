@@ -52,6 +52,6 @@ frame_t *frame_lookup(physaddr_t address);
 /**
  * Logs frame information on stdout
  */
-void frame_log();
+void frame_log(void);
 
 #endif

@@ -988,7 +988,7 @@ int vfs_open(const char *path, int flags, uint32_t mode, file_t **out)
     // O_TRUNC: a regular file opened for writing starts empty (ignored without write access, and on devices)
     if ((flags & O_TRUNC) && (access & FILE_WRITE) && node->type == VFS_FILE)
     {
-        int ret = vfs_truncate(node, 0);
+        ret = vfs_truncate(node, 0);
         if (ret < 0)
         {
             file_put(file);

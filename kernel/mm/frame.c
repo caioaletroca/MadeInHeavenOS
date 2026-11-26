@@ -90,7 +90,7 @@ frame_t *frame_lookup(physaddr_t address)
     return NULL; // Frame not found
 }
 
-void frame_log()
+void frame_log(void)
 {
     for (zone_t *zone = zone_list; zone != NULL; zone = zone->next)
     {

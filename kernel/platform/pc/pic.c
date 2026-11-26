@@ -1,7 +1,7 @@
 #include "pic.h"
 #include <x86/io.h>
 
-void pic_disable(void)
+static void pic_disable(void)
 {
 	outb(PIC1_DATA, 0xfd);
 	outb(PIC2_DATA, 0xff);

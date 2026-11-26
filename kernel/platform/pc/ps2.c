@@ -8,12 +8,12 @@
  */
 static struct ps2_device_t ps2_devices[2];
 
-static inline uint8_t ps2_read_status()
+static inline uint8_t ps2_read_status(void)
 {
     return inb(PS2_STATUS);
 }
 
-static inline uint8_t ps2_read_data()
+static inline uint8_t ps2_read_data(void)
 {
     while ((ps2_read_status() & 1) == 0)
     {
@@ -29,7 +29,7 @@ static inline void ps2_write_data(uint8_t data)
     return outb(PS2_DATA, data);
 }
 
-static inline uint8_t ps2_read_configuration_byte()
+static inline uint8_t ps2_read_configuration_byte(void)
 {
     // Send command to read the Byte 0 on RAM
     outb(PS2_COMMAND, PS2_COMMAND_READ_BYTE_0);
@@ -43,12 +43,12 @@ static inline void ps2_write_configuration_byte(uint8_t byte)
     ps2_write_data(byte);
 }
 
-uint8_t ps2_flush_buffer()
+uint8_t ps2_flush_buffer(void)
 {
     return inb(PS2_DATA);
 }
 
-void ps2_disable()
+void ps2_disable(void)
 {
     outb(PS2_COMMAND, PS2_COMMAND_DISABLE_FIRST_PORT);
     outb(PS2_COMMAND, PS2_COMMAND_DISABLE_SECOND_PORT);
@@ -57,7 +57,7 @@ void ps2_disable()
     ps2_devices[1].enabled = false;
 }
 
-void ps2_enable()
+void ps2_enable(void)
 {
     outb(PS2_COMMAND, PS2_COMMAND_ENABLE_FIRST_PORT);
     outb(PS2_COMMAND, PS2_COMMAND_ENABLE_SECOND_PORT);
@@ -84,7 +84,7 @@ uint8_t ps2_unset_configuration_byte(uint8_t byte)
     return b;
 }
 
-void ps2_self_test()
+void ps2_self_test(void)
 {
     // First save the previous value of Configuration Byte
     uint8_t byte = ps2_read_configuration_byte();
@@ -102,7 +102,7 @@ void ps2_self_test()
     ps2_write_configuration_byte(byte);
 }
 
-void ps2_interface_test()
+void ps2_interface_test(void)
 {
     outb(PS2_COMMAND, PS2_COMMAND_TEST_FIRST_PORT);
     // Wait until PS/2 Controller responds with 0x00
