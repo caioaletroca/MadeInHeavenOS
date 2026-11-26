@@ -659,7 +659,7 @@ from the same directory.
 |---|---|
 | Entry → `kmain(uintptr_t boot_handoff)` | `boot.S`, `boot64.S` (passes Multiboot2 address in `%rdi`) |
 | Linker script defining `_kernel_physical_end` | `x86_64/linker.lds` |
-| `<asm/memory.h>`: `PAGE_SIZE`, `KERNEL_VIRTUAL_ADDRESS`, `KERNEL_DIRECT_MAP_SIZE`, `KERNEL_SELFTEST_VIRTUAL_BASE`, `USER_BASE`, `USER_STACK_TOP`, `USER_TOP` | `arch/x86/include/asm/memory.h` |
+| `<asm/memory.h>`: `PAGE_SIZE`, `KERNEL_VIRTUAL_ADDRESS`, `KERNEL_DIRECT_MAP_SIZE`, `KERNEL_SELFTEST_VIRTUAL_BASE`, `KERNEL_STACK_AREA_BASE`, `USER_BASE`, `USER_STACK_TOP`, `USER_TOP` | `arch/x86/include/asm/memory.h` |
 | `<asm/irq_flags.h>`: `irq_save/restore/enable/disable/enabled`, `irq_flags_t` | inline `pushfq/cli/sti` |
 | `<asm/cpu.h>`: `cpu_idle/cpu_halt/cpu_breakpoint` | inline `hlt`, Bochs magic breakpoint |
 | `<asm/elf.h>`: `ELF_MACHINE` (the ELF `e_machine` this arch runs) | `62` (`EM_X86_64`) |
@@ -3863,7 +3863,20 @@ sleep, semaphores, mutexes, reaper, input events + set 2 keyboard decoder.
           `e000e26`. Then `ebeca1e` names the "." and ".." checks (`vfs_name_is_dot`,
           `vfs_name_is_doubledot`, `vfs_name_is_dots`) and `ca2d4d2` moves `sys_open` and
           `sys_truncate` to guards. Gate: 48 of 48 on both boots, e2fsck clean.
-        - Next: threads, below (kernel stack guard pages first would help: see the debt list).
+        - Kernel stack guard pages (2026-11-25, the user's, guided): `77d3572` a stack area at
+          `KERNEL_STACK_AREA_BASE` (`0xFFFFA00000000000`, L4 slot 320, shared by every address
+          space): 1024 slots of an unmapped guard page and 16 KiB of single frames
+          (`kernel_stack_alloc`/`kernel_stack_free`, `mm/kernel_stack.c`), tested in `0c20c30`;
+          `e484001` threads use it instead of `kmalloc`; `d11fefb` the double fault runs on its
+          own IST stack (the TSS had one, the IDT never selected it, so an overflow reset the
+          machine; now 16 KiB); `7caf313` the double fault panics with "Kernel stack overflow"
+          and the thread when CR2 is in a guard page (`kernel_stack_is_guard`, CR2 read by
+          `fault_address_read` in `<x86/cpu.h>`), tested in `375ce6a`; `a082827` builds the
+          kernel with `-fstack-clash-protection` (a frame of a page or more probes each page, so
+          it cannot jump over a guard; no frame is that large today, the largest is 1600
+          bytes). Not tried with a real overflow (a panic by design). Gate: 48 of 48 on both
+          boots, e2fsck clean.
+        - Next: threads, below.
     - Threads (`clone`, pthreads) when a port needs them (Python, Node.js), with real locks
       for what one thread per process covers today (fd table, address space, regions,
       `brk`); SMP last.
@@ -4032,9 +4045,12 @@ A stub `riscv64`/`qemu-virt` (or custom CPU) target implementing the contracts w
   `make toolchain-headers`; not tried, its Debian may carry an older one.
 - Our shell's arguments: only `-c [--] string`; no `$0`/`$1`... (the words after the string
   are ignored), no script files (`sh file` is refused), no `set` options (`-e`, `-x`, `-i`).
-- Kernel stacks have no guard page (16 KiB `kmalloc` blocks): an overflow overwrites the page
-  below silently, as the recursive `strlen` did. Linux maps them with a guard page
-  (`VMAP_STACK`) and handles the double fault on its own stack (an IST entry).
+- Kernel stacks: thread stacks have a guard page (`mm/kernel_stack.c`), but the boot stack
+  (`boot.S`) and the self-tests' static stacks (`worker_a_stack`, `worker_b_stack`,
+  `libk_stack`) are in `.bss` inside 2 MiB pages, with none. At most 1024 stacks at once
+  (`KERNEL_STACK_SLOTS`); the area's page tables are never freed. Freeing a stack flushes the
+  TLB on this CPU only (`invlpg`): SMP must flush every CPU. NMI has no IST stack
+  (`ist_stacks[0]` is unused: an NMI on an IST stack needs care with nesting).
 - `panic` can fault inside itself: with the kernel's mappings damaged it faulted again and
   again until the machine reset, with nothing printed. It should notice it is already running
   and halt.
@@ -4440,8 +4456,8 @@ A stub `riscv64`/`qemu-virt` (or custom CPU) target implementing the contracts w
   and `DT_LNK` (no FIFOs or sockets yet). The `dirs` test hard-codes the root's layout (`bin`, `dev`, `mnt`, `sbin`, `usr`).
 - The self-tests run on `kmain`'s 16 KiB boot stack (`boot.S`), which has no guard page: an
   overflow corrupts the memory below it silently (it happened: `ext2_test_unlink` once had a
-  15 KB frame). Kernel thread stacks are 16 KiB too. A guard page (unmapped page below each
-  stack) would turn it into a page fault.
+  15 KB frame). Thread stacks have one now; running the self-tests in a kernel thread would
+  give them one too.
 - `user/tests/stdio` checks the fully buffered order through a pipe, but the line-buffered one
   (a terminal's) only by eye: no pseudo-terminal to capture it.
 - ext2 (each item becomes work when something needs it):
