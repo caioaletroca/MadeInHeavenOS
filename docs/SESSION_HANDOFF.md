@@ -3883,6 +3883,14 @@ sleep, semaphores, mutexes, reaper, input events + set 2 keyboard decoder.
           names check `snprintf`'s result; `c557157` the linker script splits the image into R,
           R E and RW segments (`PHDRS`; was one RWX segment). Gate: 48 of 48 on both boots,
           e2fsck clean.
+        - Stricter warnings (2026-11-26, the user's fixes, guided): `8552e0c` `()` becomes
+          `(void)`, file-only functions are `static`, `kmain` is declared in `<kmain.h>`,
+          `vfs_open` no longer shadows `ret`, `kern_to_phys` subtracts on `uintptr_t`; `5a0e177`
+          `common.mk` builds the kernel and libk with `-Werror` and `-Wstrict-prototypes
+          -Wmissing-prototypes -Wmissing-declarations -Wredundant-decls -Wshadow -Wpointer-arith
+          -Wuninitialized -Wformat=2 -Wvla -Wundef` (user/ sets its own CFLAGS; the comment
+          names the flags left off and why). A new warning now fails the build. Gate: 48 of 48
+          on both boots, e2fsck clean.
         - Next: threads, below.
     - Threads (`clone`, pthreads) when a port needs them (Python, Node.js), with real locks
       for what one thread per process covers today (fd table, address space, regions,
@@ -4062,8 +4070,6 @@ A stub `riscv64`/`qemu-virt` (or custom CPU) target implementing the contracts w
   `.rodata`/`.data` their own (`c557157`), but boot.S maps the whole image with 2 MiB RWX
   pages, so code is writable and data executable. Enforcing it means mapping the image with
   4 KiB pages and the segments' permissions (and NX on data), as Linux does.
-- The stricter warnings commented out in `common.mk` (`-Wshadow`, `-Wmissing-prototypes`,
-  `-Wswitch-enum`...) are off, and nothing fails the build on a warning (`-Werror`).
 - `panic` can fault inside itself: with the kernel's mappings damaged it faulted again and
   again until the machine reset, with nothing printed. It should notice it is already running
   and halt.
