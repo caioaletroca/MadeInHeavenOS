@@ -346,6 +346,15 @@ static void mm_kernel_stack_test(void)
     KASSERT(again == first);
     KASSERT(arch_mmu_translate(root, (uintptr_t)again, &physical) == 0);
 
+    // The double fault handler's question: a guard page, or not?
+    uintptr_t stack = (uintptr_t)again;
+    KASSERT(kernel_stack_is_guard(stack - 1));
+    KASSERT(kernel_stack_is_guard(stack - PAGE_SIZE));
+    KASSERT(!kernel_stack_is_guard(stack));
+    KASSERT(!kernel_stack_is_guard(stack + KERNEL_STACK_SIZE - 1));
+    KASSERT(!kernel_stack_is_guard(KERNEL_STACK_AREA_BASE - 1));
+    KASSERT(!kernel_stack_is_guard(0));
+
     kernel_stack_free(again);
     kernel_stack_free(second);
     kernel_stack_free(NULL);
