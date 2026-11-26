@@ -55,7 +55,7 @@ void screen_put(struct screen *scr, uint32_t c)
     if (scr->pos_y >= SCREEN_HEIGHT)
     {
         // Copy contents one live before
-        memcpy(&scr->buf, &scr->buf[SCREEN_WIDTH], SCREEN_WIDTH * (SCREEN_HEIGHT - 1));
+        memmove(scr->buf, &scr->buf[SCREEN_WIDTH], SCREEN_WIDTH * (SCREEN_HEIGHT - 1));
 
         // Clear last line
         memset(&scr->buf[SCREEN_WIDTH * (SCREEN_HEIGHT - 1)], screen_glyph(' '), SCREEN_WIDTH);
