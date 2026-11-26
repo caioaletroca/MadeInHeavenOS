@@ -145,7 +145,14 @@ static void partition_add(block_device_t *disk, int slot, const mbr_entry_t *ent
         return;
     }
 
-    snprintf(partition->block.name, sizeof(partition->block.name), "%s%d", disk->name, slot);
+    int length = snprintf(partition->block.name, sizeof(partition->block.name), "%s%d", disk->name, slot);
+    if (length >= (int)sizeof(partition->block.name))
+    {
+        log_error("partition: %s%d is too long a name\n", disk->name, slot);
+        kfree(partition);
+        return;
+    }
+
     partition->block.private = partition;
     partition->block.rdev = MIHOS_MKDEV(MIHOS_MAJOR(disk->rdev), MIHOS_MINOR(disk->rdev) + slot);
     partition->block.sector_count = entry->sector_count;

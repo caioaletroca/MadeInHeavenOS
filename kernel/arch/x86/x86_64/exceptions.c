@@ -143,7 +143,7 @@ static void exception_handler(isr_context_t *regs)
             exception_messages[int_no],
             (void *)regs->rip,
             (void *)regs->rsp,
-            int_no, (regs->info & 0xFFFFFFFF));
+            int_no, (unsigned int)(regs->info & 0xFFFFFFFF));
     }
     else
     {

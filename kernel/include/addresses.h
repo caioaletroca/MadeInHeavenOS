@@ -28,7 +28,7 @@ static inline kernaddr_t phys_to_kern(physaddr_t address)
  * @param address	Kernel address
  * @return			Physical address
  */
-static inline physaddr_t kern_to_phys(kernaddr_t address)
+static inline physaddr_t kern_to_phys(const void *address)
 {
 	if (address == NULL)
 		return (physaddr_t)NULL;

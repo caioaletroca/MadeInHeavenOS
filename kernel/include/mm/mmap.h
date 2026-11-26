@@ -49,11 +49,4 @@ typedef struct mmap
  */
 void mmap_init(const boot_info_t *info);
 
-/**
- * Logs Memory Map information to stdout
- *
- * @param ctx       Memory map context pointer
- */
-static void mmap_log(mmap_t *ctx);
-
 #endif

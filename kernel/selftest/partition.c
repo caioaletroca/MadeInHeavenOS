@@ -48,7 +48,8 @@ static block_device_t *partition_test_disk(void)
 static block_device_t *partition_expect(block_device_t *disk, int slot, uint64_t sectors)
 {
     char name[BLOCK_NAME_MAX];
-    snprintf(name, sizeof(name), "%s%d", disk->name, slot);
+    if (snprintf(name, sizeof(name), "%s%d", disk->name, slot) >= (int)sizeof(name))
+        panic("Partition self-test: %s%d is too long a name\n", disk->name, slot);
 
     block_device_t *part = block_find(name);
     if (part == NULL)
@@ -66,7 +67,8 @@ static block_device_t *partition_expect(block_device_t *disk, int slot, uint64_t
 static void partition_expect_none(block_device_t *disk, int slot)
 {
     char name[BLOCK_NAME_MAX];
-    snprintf(name, sizeof(name), "%s%d", disk->name, slot);
+    if (snprintf(name, sizeof(name), "%s%d", disk->name, slot) >= (int)sizeof(name))
+        panic("Partition self-test: %s%d is too long a name\n", disk->name, slot);
 
     if (block_find(name) != NULL)
         panic("Partition self-test: %s exists, but its slot is %s\n", name, slot == 2 ? "empty" : "extended");

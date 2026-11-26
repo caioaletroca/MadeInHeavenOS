@@ -298,7 +298,7 @@ static void page_fault_handler(isr_context_t *regs)
         return;
     }
 
-    panic("Page fault at address: %p, error: %p", virtual_address, error_code);
+    panic("Page fault at address: %p, error: 0x%lx", (void *)virtual_address, error_code);
 }
 
 /* ---- Architecture contract (include/arch/mmu.h) ---- */

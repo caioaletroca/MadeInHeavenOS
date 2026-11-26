@@ -314,22 +314,3 @@ void mmap_init(const boot_info_t *info)
 
     mmap_release_regions(&memory_map.available);
 }
-
-static void mmap_log(mmap_t *ctx)
-{
-    log_debug("- Memory Map -\n");
-
-    log_debug("Reserved:    [ %u ]\n", ctx->reserved.length);
-    for (size_t i = 0; i < ctx->reserved.length; i++)
-    {
-        mmap_region_t *region = &ctx->reserved.regions[i];
-        log_debug("    [ 0x%p : 0x%p ] %u bytes\n", region->base, region->base + region->size - 1, region->size);
-    }
-
-    log_debug("Available:   [ %u ]\n", ctx->available.length);
-    for (size_t i = 0; i < ctx->available.length; i++)
-    {
-        mmap_region_t *region = &ctx->available.regions[i];
-        log_debug("    [ 0x%p : 0x%p ] %u bytes\n", region->base, region->base + region->size - 1, region->size);
-    }
-}
