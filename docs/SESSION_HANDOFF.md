@@ -3950,7 +3950,25 @@ sleep, semaphores, mutexes, reaper, input events + set 2 keyboard decoder.
           refusals, and the last thread out (a worker that outlives the first thread and ends
           the process with `exit(7)` or `thread_exit`). Gate: 49 of 49 on both boots (154 s
           live, 414 s from disk), e2fsck clean.
-        - Next: step 4, `exit` and fatal signals end every thread, `exec` stops the others.
+        - Step 4 (2026-11-26, the user's, guided): `5f284c9` `process_t.ending`
+          (`requested`, `keeper`, `alone`; under the process lock), Linux's group exit and
+          de_thread. `process_ending_start_locked` raises it once: the first exit, fatal
+          signal or exec wins, a later one ends only its own thread. It clears a stop and
+          wakes the interruptible sleepers; the rest notice in `signal_deliver` (checked
+          before any signal: every switch to a thread, even a new one, passes it) or in
+          `sleep_interrupted` (wait.c, before and after sleeping). No thread kills another:
+          each ends itself through `process_thread_exit`. `process_exit` and
+          `process_exit_signal` go through `process_end`, which stores the status and
+          `killed_by` only for the winner; the last thread out keeps them. `process_exec`
+          raises it with itself as keeper and sleeps on `alone` until `thread_count` is 1
+          (the thread that takes it to 1 wakes it), then lowers it; if it lost, it destroys
+          the new space and ends. `fork` already copied only the caller. `2c30512` the
+          `threads` test: exit from main and a fault in a worker and SIGKILL from outside end a
+          spinning and a sleeping worker; exec ends a worker blocked on a pipe that only the
+          new image writes to (not a timer, which the exec's own loading could outlast; the
+          pipes sit at fds 10-13: a process has 16, so dup2 to 20 failed). Gate:
+          49 of 49 on both boots (137 s live, 379 s from disk), e2fsck clean.
+        - Next: step 5, a signal mask per thread, delivery to one thread, `pthread_kill`.
 - Phase B's hardware path (PCI enumeration, then AHCI/NVMe; GPT) waits until after phase D's
   prerequisites.
 
@@ -4295,8 +4313,13 @@ A stub `riscv64`/`qemu-virt` (or custom CPU) target implementing the contracts w
 - `input.c`'s event ring still uses `irq_save` (could get an `input_lock` like the console).
 - No `in_interrupt()` guard: blocking from an IRQ handler is not detected.
 - No `thread_join`; a `thread_t *` from `thread_create` is only valid until that thread exits.
-- Until threads step 4, `exit` (and a fatal signal) ends only the calling thread while others
-  run, not the process (POSIX's `exit` ends them all; Linux's `exit_group`).
+- A stop signal (SIGSTOP, SIGTSTP, ...) stops only the thread that takes it, not the process's
+  other threads (threads step 5, with per-thread signals).
+- The first ending of a process wins: an `exit` in another thread during an `exec`'s wait for
+  the others ends only that thread, and the exec goes on (Linux aborts the exec instead).
+- Ending the other threads relies on one CPU: "check the flag, then sleep" is atomic only
+  because the sleeper holds a spinlock with IRQs off; SMP needs the wake and the check paired
+  under one lock (see the SMP item).
 - Sleep queue is scanned linearly on every tick.
 - Every block/yield goes through `int`/`iretq`; consider the two-level (Linux/xv6) context switch
   if blocking becomes frequent (hidden behind `arch_yield`).
