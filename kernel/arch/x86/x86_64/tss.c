@@ -3,7 +3,7 @@
 #include <x86/gdt.h>
 #include <asm/memory.h>
 
-#define TSS_IST_STACK_SIZE PAGE_SIZE
+#define TSS_IST_STACK_SIZE (4 * PAGE_SIZE)
 
 // Access byte of a 64-bit TSS descriptor: present, type 0x9 (available TSS)
 #define GDT_TSS_ACCESS (0x80 | 0x09) // Present bit | type (Available 64-bit TSS)

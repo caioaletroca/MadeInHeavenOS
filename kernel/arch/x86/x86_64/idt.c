@@ -1,6 +1,7 @@
 #include <x86/gdt.h>
 #include <x86/idt.h>
 #include <x86/vectors.h>
+#include <x86/tss.h>
 
 #define ISR_NAME(index) isr_##index
 
@@ -322,4 +323,8 @@ void idt_init(void)
 	IDT_INSTALL_STI(253);
 	IDT_INSTALL_STI(254);
 	IDT_INSTALL_STI(255);
+
+	// A double fault can come from a broken stack (a kernel stack run into its guard page):
+	// it always switches to a stack of its own, or the CPU would fault again and reset
+	idt_entries[VECTOR_EXCEPTION_DOUBLE_FAULT].ist = TSS_IST_DOUBLE_FAULT;
 }
