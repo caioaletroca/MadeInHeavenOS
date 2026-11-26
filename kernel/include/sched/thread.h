@@ -5,13 +5,14 @@
 #include <stdint.h>
 #include <sys/list.h>
 #include <asm/fpu.h>
+#include <mm/kernel_stack.h>
 
 typedef void (*thread_entry_t)(void *arg);
 
-// Default stack size for threads.
-#define THREAD_STACK_SIZE (16 * 1024)
+// Default stack size for threads: a kernel stack, with its guard page below (mm/kernel_stack.c)
+#define THREAD_STACK_SIZE KERNEL_STACK_SIZE
 
-// Thread struct and stack come from kmalloc and are freed by the reaper
+// The thread struct comes from kmalloc, its stack from kernel_stack_alloc; the reaper frees both
 #define THREAD_FLAG_OWNED (1u << 0)
 
 /**

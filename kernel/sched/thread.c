@@ -5,6 +5,7 @@
 #include <arch/context.h>
 #include <asm/irq_flags.h>
 #include <mm/kmalloc.h>
+#include <mm/kernel_stack.h>
 #include <panic.h>
 
 static spinlock_t tid_lock = SPINLOCK_INIT;
@@ -51,7 +52,7 @@ static void thread_reaper(void *arg)
         }
 
         process = zombie->process;
-        kfree(zombie->stack);
+        kernel_stack_free(zombie->stack);
         kfree(zombie);
         process_release(process);
     }
@@ -114,11 +115,11 @@ int thread_init(thread_t *thread, void *stack, size_t stack_size, thread_entry_t
 thread_t *thread_create(thread_entry_t entry, void *arg)
 {
     thread_t *thread = kzalloc(sizeof(thread_t));
-    void *stack = kmalloc(THREAD_STACK_SIZE);
+    void *stack = kernel_stack_alloc();
 
     if (thread == NULL || stack == NULL || thread_init(thread, stack, THREAD_STACK_SIZE, entry, arg) != 0)
     {
-        kfree(stack);
+        kernel_stack_free(stack);
         kfree(thread);
         return NULL;
     }
@@ -147,7 +148,7 @@ static thread_t *thread_user_add(process_t *process, thread_t *thread, void *sta
 {
     if (context == NULL)
     {
-        kfree(stack);
+        kernel_stack_free(stack);
         kfree(thread);
         return NULL;
     }
@@ -166,7 +167,7 @@ static thread_t *thread_user_add(process_t *process, thread_t *thread, void *sta
 thread_t *thread_create_user(process_t *process, uintptr_t entry, uintptr_t user_stack)
 {
     thread_t *thread = kzalloc(sizeof(thread_t));
-    void *stack = kmalloc(THREAD_STACK_SIZE);
+    void *stack = kernel_stack_alloc();
     void *context = NULL;
 
     if (process != NULL && thread != NULL && stack != NULL)
@@ -181,7 +182,7 @@ thread_t *thread_create_user(process_t *process, uintptr_t entry, uintptr_t user
 thread_t *thread_create_fork(process_t *process, thread_t *parent)
 {
     thread_t *thread = kzalloc(sizeof(thread_t));
-    void *stack = kmalloc(THREAD_STACK_SIZE);
+    void *stack = kernel_stack_alloc();
     void *context = NULL;
 
     if (parent != NULL && thread != NULL && stack != NULL)
