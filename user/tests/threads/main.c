@@ -1,6 +1,9 @@
 #include <sys/wait.h>
 #include <mihos/syscall.h>
+#include <signal.h>
+#include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 #include <time.h>
 #include <unistd.h>
 #include <test.h>
@@ -20,10 +23,22 @@
  * run only raw system calls, on globals, and end with thread_exit. The last
  * thread of a process to end ends the process: with thread_exit, status 0;
  * with exit, its status.
+ *
+ * exit, a fatal signal and exec end every other thread: one spinning in user
+ * space, one asleep in the kernel. exit's status, or the signal, is the
+ * process's. exec waits until the others are gone: a thread left behind would
+ * run on in the new program (the same binary here, at the same addresses). The
+ * worker waits in the kernel for a byte only the new image sends; the new image
+ * sends it and checks that nothing answers.
  */
 
 #define WORKER_STACK_SIZE 16384
 #define WORKER_SLEEP_MS 100
+#define ANSWER_WAIT_MS 100 // how long the new image gives a thread left behind to answer
+#define EXEC_FAILED 99     // a child's status if its exec came back
+#define SETUP_FAILED 100   // a child's status if it could not set up its pipes or threads
+
+static char *self;
 
 // A system call with no libc around it: the kernel's result as it is (-errno on error)
 static long raw_call(long number, long first, long second, long third)
@@ -131,7 +146,7 @@ static int last_thread_status(long how)
     {
         last_how = how;
         if (raw_call(SYS_THREAD_CREATE, (long)last_worker, stack_top(last_stack, sizeof(last_stack)), 0) <= 0)
-            _exit(100);
+            _exit(SETUP_FAILED);
         raw_thread_exit();
     }
 
@@ -148,6 +163,177 @@ static void last_thread_ends_process(void)
 
     status = last_thread_status(SYS_THREAD_EXIT);
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0); // thread_exit's: 0
+}
+
+// ---- exit, a fatal signal and exec end the other threads ----
+
+static uint8_t spinning_stack[WORKER_STACK_SIZE] __attribute__((aligned(16)));
+static uint8_t sleeping_stack[WORKER_STACK_SIZE] __attribute__((aligned(16)));
+static uint8_t faulting_stack[WORKER_STACK_SIZE] __attribute__((aligned(16)));
+static uint8_t left_behind_stack[WORKER_STACK_SIZE] __attribute__((aligned(16)));
+static volatile int never;   // a futex word nobody sets: who waits on it sleeps until ended
+static volatile long spins;
+
+#define EXIT_STATUS 5
+#define ANSWER_READ_FD 10 // a thread left behind by exec answers into this pipe
+#define ANSWER_WRITE_FD 11
+#define WAKE_READ_FD 12   // the new image wakes it through this one (fds stop at 15)
+#define WAKE_WRITE_FD 13
+
+// Runs in user space until it is ended
+static __attribute__((noreturn)) void spinning_worker(void)
+{
+    for (;;)
+        spins++;
+}
+
+// Asleep in the kernel until it is ended
+static __attribute__((noreturn)) void sleeping_worker(void)
+{
+    for (;;)
+        raw_call(SYS_FUTEX_WAIT, (long)&never, 0, 0);
+}
+
+// Writes to a null pointer: SIGSEGV, which kills the process
+static __attribute__((noreturn)) void faulting_worker(void)
+{
+    struct timespec pause = {0, WORKER_SLEEP_MS * 1000000L};
+    raw_call(SYS_NANOSLEEP, (long)&pause, 0, 0);
+
+    *(volatile int *)0 = 1;
+    raw_thread_exit();
+}
+
+/*
+ * Waits in the kernel for a byte that only the new image sends. Not a timer: the exec
+ * (reading this whole binary, sharing the CPU with the spinner) may take longer than any
+ * sleep, and the worker must not answer before it. Left running by exec, it wakes in the
+ * new program and answers.
+ */
+static __attribute__((noreturn)) void left_behind_worker(void)
+{
+    char byte;
+    raw_call(SYS_READ, WAKE_READ_FD, (long)&byte, 1);
+
+    raw_call(SYS_WRITE, ANSWER_WRITE_FD, (long)"x", 1);
+    raw_thread_exit();
+}
+
+static bool start(void (*entry)(void), uint8_t *stack)
+{
+    return raw_call(SYS_THREAD_CREATE, (long)entry, stack_top(stack, WORKER_STACK_SIZE), 0) > 0;
+}
+
+// Waits for pid; returns its wait status, or -1
+static int status_of(pid_t pid)
+{
+    int status = 0;
+    if (pid < 0 || waitpid(pid, &status, 0) != pid)
+        return -1;
+    return status;
+}
+
+static void exit_ends_every_thread(void)
+{
+    pid_t pid = fork();
+    if (pid == 0)
+    {
+        if (!start(spinning_worker, spinning_stack) || !start(sleeping_worker, sleeping_stack))
+            _exit(SETUP_FAILED);
+        raw_call(SYS_EXIT, EXIT_STATUS, 0, 0);
+    }
+
+    int status = status_of(pid);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == EXIT_STATUS); // exit's status, nothing left
+}
+
+static void fatal_signal_ends_every_thread(void)
+{
+    // A fault in a worker, main asleep
+    pid_t pid = fork();
+    if (pid == 0)
+    {
+        if (!start(spinning_worker, spinning_stack) || !start(faulting_worker, faulting_stack))
+            _exit(SETUP_FAILED);
+        for (;;)
+            raw_call(SYS_FUTEX_WAIT, (long)&never, 0, 0);
+    }
+
+    int status = status_of(pid);
+    CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV);
+
+    // SIGKILL from outside, every thread asleep or spinning
+    int ready[2];
+    CHECK(pipe(ready) == 0);
+    pid = fork();
+    if (pid == 0)
+    {
+        close(ready[0]);
+        if (!start(spinning_worker, spinning_stack) || !start(sleeping_worker, sleeping_stack))
+            _exit(SETUP_FAILED);
+        raw_call(SYS_WRITE, ready[1], (long)"r", 1);
+        for (;;)
+            raw_call(SYS_FUTEX_WAIT, (long)&never, 0, 0);
+    }
+
+    close(ready[1]);
+    char byte;
+    CHECK(read(ready[0], &byte, 1) == 1);
+    close(ready[0]);
+    CHECK(kill(pid, SIGKILL) == 0);
+
+    status = status_of(pid);
+    CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+}
+
+// The new image: wakes anything exec left behind; 0 if nothing answers
+static int after_exec(void)
+{
+    if (write(WAKE_WRITE_FD, "w", 1) != 1)
+        return 2;
+
+    struct timespec pause = {0, ANSWER_WAIT_MS * 1000000L};
+    nanosleep(&pause, NULL);
+
+    // Our end gone, a read sees the end of the pipe unless something answered first
+    close(ANSWER_WRITE_FD);
+    char byte;
+    return read(ANSWER_READ_FD, &byte, 1) == 0 ? 0 : 1;
+}
+
+// Gives a new pipe's ends the fds read_fd and write_fd
+static bool pipe_at(int read_fd, int write_fd)
+{
+    int ends[2];
+    if (pipe(ends) != 0 || dup2(ends[0], read_fd) < 0 || dup2(ends[1], write_fd) < 0)
+        return false;
+    close(ends[0]);
+    close(ends[1]);
+    return true;
+}
+
+static void exec_ends_other_threads(void)
+{
+    pid_t pid = fork();
+    if (pid == 0)
+    {
+        if (!pipe_at(ANSWER_READ_FD, ANSWER_WRITE_FD) || !pipe_at(WAKE_READ_FD, WAKE_WRITE_FD))
+            _exit(SETUP_FAILED);
+
+        if (!start(spinning_worker, spinning_stack) || !start(left_behind_worker, left_behind_stack))
+            _exit(SETUP_FAILED);
+
+        char *argv[] = {self, "after-exec", NULL};
+        execve(self, argv, NULL);
+        _exit(EXEC_FAILED);
+    }
+
+    int status = status_of(pid);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) != SETUP_FAILED); // the pipes and the threads were there
+    CHECK(WEXITSTATUS(status) != EXEC_FAILED);  // the exec happened
+    CHECK(WEXITSTATUS(status) != 1);            // nothing left behind answered
+    CHECK(WEXITSTATUS(status) == 0);            // the new program ran alone
 }
 
 // ---- gettid ----
@@ -202,12 +388,19 @@ static void thread_ids(void)
     CHECK(thread_id() == tid); // unchanged by the forks
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    self = argv[0];
+    if (argc > 1 && strcmp(argv[1], "after-exec") == 0)
+        return after_exec();
+
     thread_ids();
     shares_memory();
     refuses_bad_addresses();
     last_thread_ends_process();
+    exit_ends_every_thread();
+    fatal_signal_ends_every_thread();
+    exec_ends_other_threads();
 
     return test_status();
 }
