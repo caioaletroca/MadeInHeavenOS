@@ -3935,7 +3935,22 @@ sleep, semaphores, mutexes, reaper, input events + set 2 keyboard decoder.
           with `address_space_read_locked`, and lets the mutex go before sleeping.
           `address_space.h`'s comments all have `@param`/`@return` and the lock rule. Gate:
           49 of 49 on both boots (134 s live, 308 s from disk), e2fsck clean.
-        - Next: step 3, `SYS_THREAD_CREATE`/`SYS_THREAD_EXIT`.
+        - Step 3 (2026-11-26, the user's, guided): `7b62da9` `SYS_THREAD_CREATE` (62,
+          `entry, stack`: the thread enters user mode there with every other register and its
+          thread pointer 0; mlibc will put its function, argument and block on that stack;
+          `EINVAL` for an entry or stack outside user memory, which would fault `iretq` inside
+          the kernel) and `SYS_THREAD_EXIT` (63). `thread_create_user`/`_fork` return the id,
+          read before `scheduler_add` (the thread may run, exit and be freed before the creator
+          looks), or `-ENOMEM`. `process_thread_exit` takes the thread off the list and
+          decrements `thread_count` in one locked step, so exactly one thread sees 0; only that
+          one runs the old `process_exit` work (memory, `EXITED`, parent, orphans, files).
+          `thread_exit` no longer touches the list. `process_exit` calls `process_thread_exit`
+          for now. `6cc1a2b` the `threads` test starts raw threads (thread pointer 0, so
+          raw system calls on globals only): shared memory through a futex, the `EINVAL`
+          refusals, and the last thread out (a worker that outlives the first thread and ends
+          the process with `exit(7)` or `thread_exit`). Gate: 49 of 49 on both boots (154 s
+          live, 414 s from disk), e2fsck clean.
+        - Next: step 4, `exit` and fatal signals end every thread, `exec` stops the others.
 - Phase B's hardware path (PCI enumeration, then AHCI/NVMe; GPT) waits until after phase D's
   prerequisites.
 
@@ -4280,6 +4295,8 @@ A stub `riscv64`/`qemu-virt` (or custom CPU) target implementing the contracts w
 - `input.c`'s event ring still uses `irq_save` (could get an `input_lock` like the console).
 - No `in_interrupt()` guard: blocking from an IRQ handler is not detected.
 - No `thread_join`; a `thread_t *` from `thread_create` is only valid until that thread exits.
+- Until threads step 4, `exit` (and a fatal signal) ends only the calling thread while others
+  run, not the process (POSIX's `exit` ends them all; Linux's `exit_group`).
 - Sleep queue is scanned linearly on every tick.
 - Every block/yield goes through `int`/`iretq`; consider the two-level (Linux/xv6) context switch
   if blocking becomes frequent (hidden behind `arch_yield`).
