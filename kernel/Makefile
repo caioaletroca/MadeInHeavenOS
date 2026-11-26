@@ -20,6 +20,10 @@ CPPFLAGS += -I$(ARCH_PUBLIC_INCLUDE)
 # names user programs see, so the two can never drift apart
 CPPFLAGS += -Iinclude/uapi
 
+# A frame larger than a page touches each page on the way down, so it reaches its stack's
+# guard page (mm/kernel_stack.c) instead of jumping over it into the stack below
+CFLAGS += -fstack-clash-protection
+
 $(BINARY_DIR)/arch/%.o $(BINARY_DIR)/platform/%.o: CPPFLAGS += -I$(ARCH_PRIVATE_INCLUDE)
 
 ###########################################
