@@ -6,6 +6,7 @@
 #include <asm/memory.h>
 #include <mm/frame.h>
 #include <mm/kmalloc.h>
+#include <mm/kernel_stack.h>
 #include <mm/address_space.h>
 #include <string.h>
 #include <panic.h>
@@ -302,6 +303,54 @@ static void mm_stack_growth_test(void)
     address_space_destroy(space);
 }
 
+/**
+ * Tests that a kernel stack is mapped and writable end to end, with an unmapped guard page
+ * right below it, and that freeing it unmaps it and hands its slot to the next stack.
+ */
+static void mm_kernel_stack_test(void)
+{
+    mmu_root_t *root = arch_mmu_kernel_root();
+    physaddr_t physical;
+
+    uint8_t *first = kernel_stack_alloc();
+    uint8_t *second = kernel_stack_alloc();
+    KASSERT(first != NULL && second != NULL && first != second);
+
+    uint8_t *stacks[] = {first, second};
+    for (unsigned int i = 0; i < 2; i++)
+    {
+        uintptr_t stack = (uintptr_t)stacks[i];
+        KASSERT(stack % PAGE_SIZE == 0);
+
+        for (uintptr_t page = stack; page < stack + KERNEL_STACK_SIZE; page += PAGE_SIZE)
+            KASSERT(arch_mmu_translate(root, page, &physical) == 0);
+        KASSERT(arch_mmu_translate(root, stack - PAGE_SIZE, &physical) != 0);
+
+        // Both ends can be written: the bottom, and the last byte below the top
+        stacks[i][0] = 0xA5;
+        stacks[i][KERNEL_STACK_SIZE - 1] = 0x5A;
+        KASSERT(stacks[i][0] == 0xA5 && stacks[i][KERNEL_STACK_SIZE - 1] == 0x5A);
+    }
+
+    // Neither runs into the other: a guard page at least between them
+    uintptr_t low = (uintptr_t)(first < second ? first : second);
+    uintptr_t high = (uintptr_t)(first < second ? second : first);
+    KASSERT(low + KERNEL_STACK_SIZE + PAGE_SIZE <= high);
+
+    // Freed, it is unmapped, and the next stack reuses the slot
+    kernel_stack_free(first);
+    for (uintptr_t page = (uintptr_t)first; page < (uintptr_t)first + KERNEL_STACK_SIZE; page += PAGE_SIZE)
+        KASSERT(arch_mmu_translate(root, page, &physical) != 0);
+
+    uint8_t *again = kernel_stack_alloc();
+    KASSERT(again == first);
+    KASSERT(arch_mmu_translate(root, (uintptr_t)again, &physical) == 0);
+
+    kernel_stack_free(again);
+    kernel_stack_free(second);
+    kernel_stack_free(NULL);
+}
+
 void mm_selftest(void)
 {
     mm_page_map_unmap_test();
@@ -315,4 +364,6 @@ void mm_selftest(void)
     mm_copy_on_write_test();
 
     mm_stack_growth_test();
+
+    mm_kernel_stack_test();
 }
