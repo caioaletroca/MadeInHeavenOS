@@ -3876,6 +3876,13 @@ sleep, semaphores, mutexes, reaper, input events + set 2 keyboard decoder.
           it cannot jump over a guard; no frame is that large today, the largest is 1600
           bytes). Not tried with a real overflow (a panic by design). Gate: 48 of 48 on both
           boots, e2fsck clean.
+        - Compiler warnings (2026-11-26, the user's C fixes, guided): kernel and libk build with
+          no warning under `-Wall -Wextra` (there were 12, none in libk). `7f668ed` the screen
+          scroll used `memcpy` on overlapping rows (a real bug: `memmove`); `eac38b0` format
+          strings, `kern_to_phys` takes `const void *`, the unused `mmap_log` is gone, partition
+          names check `snprintf`'s result; `c557157` the linker script splits the image into R,
+          R E and RW segments (`PHDRS`; was one RWX segment). Gate: 48 of 48 on both boots,
+          e2fsck clean.
         - Next: threads, below.
     - Threads (`clone`, pthreads) when a port needs them (Python, Node.js), with real locks
       for what one thread per process covers today (fd table, address space, regions,
@@ -4051,6 +4058,12 @@ A stub `riscv64`/`qemu-virt` (or custom CPU) target implementing the contracts w
   (`KERNEL_STACK_SLOTS`); the area's page tables are never freed. Freeing a stack flushes the
   TLB on this CPU only (`invlpg`): SMP must flush every CPU. NMI has no IST stack
   (`ist_stacks[0]` is unused: an NMI on an IST stack needs care with nesting).
+- No W^X for the kernel image: the linker script gives `.text` its own R E segment and
+  `.rodata`/`.data` their own (`c557157`), but boot.S maps the whole image with 2 MiB RWX
+  pages, so code is writable and data executable. Enforcing it means mapping the image with
+  4 KiB pages and the segments' permissions (and NX on data), as Linux does.
+- The stricter warnings commented out in `common.mk` (`-Wshadow`, `-Wmissing-prototypes`,
+  `-Wswitch-enum`...) are off, and nothing fails the build on a warning (`-Werror`).
 - `panic` can fault inside itself: with the kernel's mappings damaged it faulted again and
   again until the machine reset, with nothing printed. It should notice it is already running
   and halt.
