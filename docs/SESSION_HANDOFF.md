@@ -59,7 +59,7 @@ Working x86-64 PC kernel with:
   `respawn <command>` (the shell entry) restarts it forever, printing `/etc/issue` before each
   start (getty's greeting; `user/etc/` is installed into the sysroot's `etc/`). Init never exits (the kernel panics)
 - **User test programs** in `user/tests/` (`hello`, `stdio`, `brk`, `malloc`, `abort`,
-  `stdin`, `args`, `spawn`, `printf`, `reboot`, `cxx`, `files`, `dirs`, `stat`, `tty`, `devices`, `ioctl`, `disks`, `ext2`, `cwd`, `dup`, `pipe`, `shell`, `fork`, `exec`, `cow`, `stack`, `signal`, `sigaction`, `groups`, `terminal`, `stop`, `termios`, `editing`, `history`, `string`, `vectors`, `time`, `calendar`, `streams`, `memory`, `interrupts`, `concurrent`, `tls`, `futex`; `mlibc_hello` from `user/mlibc/`, on mlibc; `stdin_interactive` from a second GRUB entry), run by `/usr/tests/run`
+  `stdin`, `args`, `spawn`, `printf`, `reboot`, `cxx`, `files`, `dirs`, `stat`, `tty`, `devices`, `ioctl`, `disks`, `ext2`, `cwd`, `dup`, `pipe`, `shell`, `fork`, `exec`, `cow`, `stack`, `signal`, `sigaction`, `groups`, `terminal`, `stop`, `termios`, `editing`, `history`, `string`, `vectors`, `time`, `calendar`, `streams`, `memory`, `interrupts`, `concurrent`, `tls`, `futex`, `threads`; `mlibc_hello` from `user/mlibc/`, on mlibc; `stdin_interactive` from a second GRUB entry), run by `/usr/tests/run`
 - **A shell** (`/bin/sh`, third GRUB entry): builtins `cd`/`exit`/`fg`/`help`/`history`/`jobs`/`pwd`, the
   directory in the prompt (`mihos:/mnt>`), a ring-buffer
   history with `!!`/`!n`/`!-n`, quotes and `\` escapes, `$?`/`$$`/`$NAME`, `PATH` search,
@@ -3892,9 +3892,26 @@ sleep, semaphores, mutexes, reaper, input events + set 2 keyboard decoder.
           names the flags left off and why). A new warning now fails the build. Gate: 48 of 48
           on both boots, e2fsck clean.
         - Next: threads, below.
-    - Threads (`clone`, pthreads) when a port needs them (Python, Node.js), with real locks
-      for what one thread per process covers today (fd table, address space, regions,
-      `brk`); SMP last.
+    - Threads (pthreads), in six steps (plan of 2026-11-26): 1 a list of threads per process
+      and `gettid`; 2 locks for the fd table and the address space (preemption makes two
+      threads of a process race even on one CPU); 3 `SYS_THREAD_CREATE`/`SYS_THREAD_EXIT`
+      (our own call, as mlibc's zinnia port, not Linux's `clone` flags), the last thread out
+      runs `process_exit`; 4 `exit` and fatal signals end every thread, `exec` stops the others,
+      `fork` copies only the caller; 5 a signal mask per thread, delivery to one thread,
+      `pthread_kill`; 6 mlibc's sysdeps (`Clone`, `ThreadExit`, `PrepareStack`, the tid, a
+      `thread.S`; zinnia's `thread.cpp` is the template) and pthreads in the `threads` test.
+      Then libstdc++ with `--enable-threads=posix` (a toolchain rebuild); SMP last.
+        - Step 1 (2026-11-26, the user's, guided): `70e6b4f` `process_t.threads` (a list of
+          `thread_t.process_link`) and `thread_count` replace `process_t.thread`, under the
+          process lock. A user thread joins the list and takes its own reference to the
+          process in `thread_user_add`, before `scheduler_add` (the reaper already dropped one
+          per thread; `process_start`/`process_start_fork` no longer take one); it leaves in
+          `thread_exit`. `signal_send` wakes the first thread in an interruptible sleep (one,
+          not all: a process signal is handled once). `SYS_GETTID` (61) returns `thread->id`
+          (not equal to the pid, unlike Linux's first thread; mlibc only needs it unique and
+          nonzero). `d84301a` the `threads` test (gettid). Gate: 49 of 49 on both boots,
+          e2fsck clean.
+        - Next: step 2, the locks.
 - Phase B's hardware path (PCI enumeration, then AHCI/NVMe; GPT) waits until after phase D's
   prerequisites.
 
