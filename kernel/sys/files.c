@@ -14,12 +14,17 @@
 #define IOCTL_ARG_MAX 256
 
 /**
- * sys_file(fd): returns the file structure associated with the given file descriptor for the current process.
+ * The file open at the calling process's descriptor fd, with a reference of the caller's own
+ * (another thread may close fd meanwhile): hold it in a release_with(file_put_ref) variable.
+ *
+ * @param fd The descriptor, as the user passed it.
+ * @return The file, or NULL when fd is not open.
  */
 file_t *sys_file(unsigned long fd)
 {
-    process_t *p = scheduler_current()->process;
-    return fd < PROCESS_MAX_FILES ? p->files.open[fd] : NULL;
+    if (fd >= PROCESS_MAX_FILES)
+        return NULL;
+    return process_fd_get(scheduler_current()->process, (int)fd);
 }
 
 /**
@@ -30,7 +35,7 @@ long sys_write(unsigned long fd, uintptr_t buffer, size_t size)
     char chunk[SYSCALL_CHUNK_SIZE];
     size_t done = 0;
 
-    file_t *file = sys_file(fd);
+    file_t *file release_with(file_put_ref) = sys_file(fd);
     if (file == NULL || !(file->flags & FILE_WRITE) || file->ops->write == NULL)
         return -EBADF;
 
@@ -66,7 +71,7 @@ long sys_read(unsigned long fd, uintptr_t buffer, size_t size)
 {
     char chunk[SYSCALL_CHUNK_SIZE];
 
-    file_t *file = sys_file(fd);
+    file_t *file release_with(file_put_ref) = sys_file(fd);
     if (file == NULL || !(file->flags & FILE_READ) || file->ops->read == NULL)
         return -EBADF;
 
@@ -85,13 +90,13 @@ long sys_read(unsigned long fd, uintptr_t buffer, size_t size)
 
 long sys_close(unsigned long fd)
 {
-    process_t *p = scheduler_current()->process;
+    if (fd >= PROCESS_MAX_FILES)
+        return -EBADF;
 
-    file_t *file = sys_file(fd);
+    file_t *file = process_fd_remove(scheduler_current()->process, (int)fd);
     if (file == NULL)
         return -EBADF;
 
-    p->files.open[fd] = NULL;
     file_put(file);
     return 0;
 }
@@ -101,7 +106,7 @@ long sys_close(unsigned long fd)
  */
 long sys_dup(unsigned long fd)
 {
-    file_t *file = sys_file(fd);
+    file_t *file release_with(file_put_ref) = sys_file(fd);
     if (file == NULL)
         return -EBADF;
 
@@ -120,7 +125,7 @@ long sys_dup2(unsigned long oldfd, unsigned long newfd)
 {
     process_t *p = scheduler_current()->process;
 
-    file_t *file = sys_file(oldfd);
+    file_t *file release_with(file_put_ref) = sys_file(oldfd);
     if (file == NULL || newfd >= PROCESS_MAX_FILES)
         return -EBADF;
 
@@ -128,11 +133,7 @@ long sys_dup2(unsigned long oldfd, unsigned long newfd)
     if (oldfd == newfd)
         return (long)newfd;
 
-    file_t *old = p->files.open[newfd];
-    p->files.open[newfd] = file_get(file);
-    p->files.close_on_exec &= ~(1u << newfd);
-    if (old != NULL)
-        file_put(old);
+    file_put(process_fd_replace(p, (int)newfd, file_get(file)));
 
     return (long)newfd;
 }
@@ -157,11 +158,9 @@ long sys_open(uintptr_t path, int flags, uint32_t mode)
     file_t *file = NULL;
     return_on_error(vfs_open(buffer, flags & ~O_CLOEXEC, mode & ~current->files.umask, &file));
 
-    int fd = process_fd_install(current, file);
+    int fd = process_fd_install_from(current, file, 0, (flags & O_CLOEXEC));
     if (fd < 0)
         file_put(file);
-    else if (flags & O_CLOEXEC)
-        current->files.close_on_exec |= 1u << fd;
 
     return fd;
 }
@@ -176,7 +175,7 @@ long sys_open(uintptr_t path, int flags, uint32_t mode)
  */
 long sys_lseek(unsigned long fd, long offset, int whence)
 {
-    file_t *file = sys_file(fd);
+    file_t *file release_with(file_put_ref) = sys_file(fd);
     if (file == NULL)
         return -EBADF;
     if (file->node == NULL || file->node->type == VFS_CHARDEV || file->node->type == VFS_FIFO)
@@ -252,7 +251,7 @@ static void ioctl_argument(unsigned long request, unsigned int *direction, size_
 
 long sys_ioctl(unsigned long fd, unsigned long request, uintptr_t arg)
 {
-    file_t *file = sys_file(fd);
+    file_t *file release_with(file_put_ref) = sys_file(fd);
     if (file == NULL)
         return -EBADF;
 
@@ -297,7 +296,7 @@ long sys_ioctl(unsigned long fd, unsigned long request, uintptr_t arg)
  */
 long sys_ftruncate(unsigned long fd, long length)
 {
-    file_t *file = sys_file(fd);
+    file_t *file release_with(file_put_ref) = sys_file(fd);
     if (file == NULL)
         return -EBADF;
 
@@ -375,7 +374,7 @@ static int utime_make(const struct mihos_timespec *given, int64_t now, uint32_t 
  */
 static int fd_node(int fd, vfs_node_t **node)
 {
-    file_t *file = sys_file(fd);
+    file_t *file release_with(file_put_ref) = sys_file(fd);
     if (file == NULL)
         return -EBADF;
     if (file->node == NULL)
@@ -605,21 +604,16 @@ long sys_fcntl(unsigned long fd, int command, long arg)
 {
     process_t *p = scheduler_current()->process;
 
-    file_t *file = sys_file(fd);
+    file_t *file release_with(file_put_ref) = sys_file(fd);
     if (file == NULL)
         return -EBADF;
-
-    uint32_t bit = 1u << fd;
 
     switch (command)
     {
     case F_GETFD:
-        return (p->files.close_on_exec & bit) != 0 ? FD_CLOEXEC : 0;
+        return process_fd_close_on_exec(p, (int)fd) ? FD_CLOEXEC : 0;
     case F_SETFD:
-        if (arg & FD_CLOEXEC)
-            p->files.close_on_exec |= bit;
-        else
-            p->files.close_on_exec &= ~bit;
+        process_fd_close_on_exec_set(p, (int)fd, (arg & FD_CLOEXEC) != 0);
         return 0;
     case F_GETFL:
         return file_status_flags(file);
@@ -640,14 +634,9 @@ long sys_fcntl(unsigned long fd, int command, long arg)
         if (arg < 0 || arg >= PROCESS_MAX_FILES)
             return -EINVAL;
 
-        int new_fd = process_fd_install_from(p, file_get(file), (int)arg);
+        int new_fd = process_fd_install_from(p, file_get(file), (int)arg, command == F_DUPFD_CLOEXEC);
         if (new_fd < 0)
-        {
             file_put(file);
-            return new_fd;
-        }
-        if (command == F_DUPFD_CLOEXEC)
-            p->files.close_on_exec |= 1u << new_fd;
         return new_fd;
     }
     default:

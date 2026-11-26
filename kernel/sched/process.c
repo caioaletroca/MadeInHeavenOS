@@ -7,6 +7,7 @@
 #include <sched/signal.h>
 #include <mm/kmalloc.h>
 #include <mm/address_space.h>
+#include <mihos/errno.h>
 #include <mihos/signal.h>
 #include <mihos/wait.h>
 #include <syscall.h>
@@ -49,14 +50,9 @@ static void process_close_files(process_t *p)
     if (p == NULL)
         return;
 
-    for (int i = 0; i < PROCESS_MAX_FILES; i++)
-    {
-        if (p->files.open[i] != NULL)
-        {
-            file_put(p->files.open[i]);
-            p->files.open[i] = NULL;
-        }
-    }
+    // Each one taken out under the lock and put after it: the last put of a file may sleep
+    for (int fd = 0; fd < PROCESS_MAX_FILES; fd++)
+        file_put(process_fd_remove(p, fd));
 }
 
 /**
@@ -66,9 +62,10 @@ static void process_close_files(process_t *p)
  */
 static void process_cwd_put(process_t *p)
 {
-    if (p->files.cwd != NULL)
+    vfs_node_t *cwd release_with(vfs_node_put_ref) = NULL;
+    scoped_guard(spinlock, &p->files.lock)
     {
-        vfs_node_put(p->files.cwd);
+        cwd = p->files.cwd;
         p->files.cwd = NULL;
     }
 }
@@ -95,6 +92,7 @@ process_t *process_create(address_space_t *space)
     wait_queue_init(&p->child_exits);
     wait_queue_init(&p->stop.resume_waiters);
     spinlock_init(&p->lock);
+    spinlock_init(&p->files.lock);
 
     list_init(&p->tree.all_link);
     scoped_guard(spinlock, &process_tree_lock)
@@ -312,17 +310,22 @@ long process_signal_everyone(process_t *caller, int signal)
     return result;
 }
 
-int process_fd_install_from(process_t *p, file_t *file, int first)
+int process_fd_install_from(process_t *p, file_t *file, int first, bool close_on_exec)
 {
     if (p == NULL || file == NULL)
         return -EMFILE;
+
+    guard(spinlock, &p->files.lock);
 
     for (int i = first; i < PROCESS_MAX_FILES; i++)
     {
         if (p->files.open[i] == NULL)
         {
             p->files.open[i] = file;
-            p->files.close_on_exec &= ~(1u << i);
+            if (close_on_exec)
+                p->files.close_on_exec |= 1u << i;
+            else
+                p->files.close_on_exec &= ~(1u << i);
             return i;
         }
     }
@@ -332,7 +335,51 @@ int process_fd_install_from(process_t *p, file_t *file, int first)
 
 int process_fd_install(process_t *p, file_t *file)
 {
-    return process_fd_install_from(p, file, 0);
+    return process_fd_install_from(p, file, 0, false);
+}
+
+file_t *process_fd_get(process_t *p, int fd)
+{
+    if (fd < 0 || fd >= PROCESS_MAX_FILES)
+        return NULL;
+
+    guard(spinlock, &p->files.lock);
+    return file_get(p->files.open[fd]);
+}
+
+file_t *process_fd_remove(process_t *p, int fd)
+{
+    if (fd < 0 || fd >= PROCESS_MAX_FILES)
+        return NULL;
+
+    guard(spinlock, &p->files.lock);
+    file_t *file = p->files.open[fd];
+    p->files.open[fd] = NULL;
+    return file;
+}
+
+file_t *process_fd_replace(process_t *p, int fd, file_t *file)
+{
+    guard(spinlock, &p->files.lock);
+    file_t *old = p->files.open[fd];
+    p->files.open[fd] = file;
+    p->files.close_on_exec &= ~(1u << fd);
+    return old;
+}
+
+bool process_fd_close_on_exec(process_t *p, int fd)
+{
+    guard(spinlock, &p->files.lock);
+    return (p->files.close_on_exec & (1u << fd)) != 0;
+}
+
+void process_fd_close_on_exec_set(process_t *p, int fd, bool close_on_exec)
+{
+    guard(spinlock, &p->files.lock);
+    if (close_on_exec)
+        p->files.close_on_exec |= 1u << fd;
+    else
+        p->files.close_on_exec &= ~(1u << fd);
 }
 
 int process_start(process_t *p, uintptr_t entry, uintptr_t user_stack)
@@ -353,6 +400,9 @@ int process_start_fork(process_t *p, thread_t *parent)
 
 void process_files_inherit(process_t *child, process_t *parent)
 {
+    // The child is not running yet: only the parent's table needs its lock
+    guard(spinlock, &parent->files.lock);
+
     for (int fd = 0; fd < PROCESS_MAX_FILES; fd++)
         if (parent->files.open[fd] != NULL)
             child->files.open[fd] = file_get(parent->files.open[fd]);
@@ -365,14 +415,24 @@ void process_files_close_on_exec(process_t *p)
 {
     for (int fd = 0; fd < PROCESS_MAX_FILES; fd++)
     {
-        if ((p->files.close_on_exec & (1u << fd)) != 0 && p->files.open[fd] != NULL)
+        file_t *file = NULL;
+        scoped_guard(spinlock, &p->files.lock)
         {
-            file_put(p->files.open[fd]);
-            p->files.open[fd] = NULL;
+            if ((p->files.close_on_exec & (1u << fd)) != 0)
+            {
+                file = p->files.open[fd];
+                p->files.open[fd] = NULL;
+            }
         }
+
+        // After the lock: the last put of a file may sleep
+        file_put(file);
     }
 
-    p->files.close_on_exec = 0;
+    scoped_guard(spinlock, &p->files.lock)
+    {
+        p->files.close_on_exec = 0;
+    }
 }
 
 void process_exec(address_space_t *space, uintptr_t entry, uintptr_t user_stack)
@@ -407,17 +467,25 @@ void process_exec(address_space_t *space, uintptr_t entry, uintptr_t user_stack)
 
 void process_cwd_inherit(process_t *child, process_t *parent)
 {
-    child->files.cwd = parent->files.cwd;
-    if (child->files.cwd != NULL)
-        vfs_node_get(child->files.cwd);
+    child->files.cwd = process_cwd_get(parent);
 }
 
 void process_cwd_set(process_t *p, vfs_node_t *dir)
 {
-    vfs_node_t *old = p->files.cwd;
-    p->files.cwd = dir;
-    if (old != NULL)
-        vfs_node_put(old);
+    vfs_node_t *old release_with(vfs_node_put_ref) = NULL;
+    scoped_guard(spinlock, &p->files.lock)
+    {
+        old = p->files.cwd;
+        p->files.cwd = dir;
+    }
+}
+
+vfs_node_t *process_cwd_get(process_t *p)
+{
+    guard(spinlock, &p->files.lock);
+    if (p->files.cwd != NULL)
+        vfs_node_get(p->files.cwd);
+    return p->files.cwd;
 }
 
 void process_child_add(process_t *parent, process_t *child)

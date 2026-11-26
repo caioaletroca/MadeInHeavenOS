@@ -60,7 +60,7 @@ long sys_lstat(uintptr_t path, uintptr_t statbuf)
  */
 long sys_fstat(unsigned long fd, uintptr_t statbuf)
 {
-    file_t *file = sys_file(fd);
+    file_t *file release_with(file_put_ref) = sys_file(fd);
     if (file == NULL)
         return -EBADF;
 

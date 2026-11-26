@@ -6,7 +6,7 @@
 
 long sys_getdents(unsigned long fd, uintptr_t buffer, size_t size)
 {
-    file_t *file = sys_file(fd);
+    file_t *file release_with(file_put_ref) = sys_file(fd);
     if (file == NULL)
         return -EBADF;
     if (file->node == NULL)

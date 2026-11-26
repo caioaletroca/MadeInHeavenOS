@@ -76,6 +76,7 @@ typedef struct
 typedef struct
 {
     struct file *open[PROCESS_MAX_FILES]; // indexed by fd
+    spinlock_t lock;                      // protects open, close_on_exec and cwd: a process's threads share them
     uint32_t close_on_exec;               // bit n: close fd n at exec. Only meaningful for an open fd
     struct vfs_node *cwd;                 // where relative paths start (one reference); NULL: the root
     uint32_t umask;                       // permissions new files don't get (0777); exec keeps it
@@ -130,9 +131,10 @@ process_t *process_create_init(struct address_space *space);
  * @param p The process to install the file descriptor for.
  * @param file The file to associate with the process.
  * @param first The lowest descriptor it may use (0 to PROCESS_MAX_FILES - 1).
+ * @param close_on_exec Whether the new descriptor is closed on exec
  * @return The file descriptor on success, or -EMFILE when none is free from first up.
  */
-int process_fd_install_from(process_t *p, file_t *file, int first);
+int process_fd_install_from(process_t *p, file_t *file, int first, bool close_on_exec);
 
 /**
  * Install a file descriptor for the specified process.
@@ -142,6 +144,46 @@ int process_fd_install_from(process_t *p, file_t *file, int first);
  * @return The file descriptor index on success, or a negative error code on failure.
  */
 int process_fd_install(process_t *p, struct file *file);
+
+/**
+ * The file open at a descriptor, with a reference of the caller's own: another thread may
+ * close the descriptor meanwhile, and the file must outlive this call's use of it.
+ *
+ * @param p The process.
+ * @param fd The descriptor (0 to PROCESS_MAX_FILES - 1).
+ * @return The file (put it when done), or NULL when fd is not open.
+ */
+struct file *process_fd_get(process_t *p, int fd);
+
+/**
+ * Take the file out of a descriptor, which becomes free (close).
+ *
+ * @param p The process.
+ * @param fd The descriptor (0 to PROCESS_MAX_FILES - 1).
+ * @return The file, whose reference moves to the caller (put it), or NULL when fd is not open.
+ */
+struct file *process_fd_remove(process_t *p, int fd);
+
+/**
+ * Put a file at a descriptor, open or not, in one step (dup2). The new descriptor is not
+ * closed on exec.
+ *
+ * @param p The process.
+ * @param fd The descriptor (0 to PROCESS_MAX_FILES - 1).
+ * @param file The file; the caller's reference moves into the table.
+ * @return The file that was there (put it), or NULL.
+ */
+struct file *process_fd_replace(process_t *p, int fd, struct file *file);
+
+/**
+ * Whether a descriptor is closed on exec (fcntl F_GETFD).
+ */
+bool process_fd_close_on_exec(process_t *p, int fd);
+
+/**
+ * Set or clear a descriptor's close-on-exec flag (fcntl F_SETFD).
+ */
+void process_fd_close_on_exec_set(process_t *p, int fd, bool close_on_exec);
 
 /**
  * Start the specified process by setting its entry point and user stack.
@@ -186,6 +228,15 @@ void process_cwd_inherit(process_t *child, process_t *parent);
  * @param dir A directory, with one reference for the process.
  */
 void process_cwd_set(process_t *p, struct vfs_node *dir);
+
+/**
+ * The current directory, with a reference of the caller's own: another thread's chdir may
+ * replace it meanwhile.
+ *
+ * @param p The process.
+ * @return The directory (put it when done), or NULL for the root.
+ */
+struct vfs_node *process_cwd_get(process_t *p);
 
 /**
  * Close every fd marked close-on-exec.

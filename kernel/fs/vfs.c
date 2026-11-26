@@ -213,14 +213,16 @@ int vfs_mount(const char *path, vfs_node_t *root)
  */
 static vfs_node_t *vfs_lookup_start(const char *path)
 {
-    vfs_node_t *start = vfs_root;
-
     thread_t *thread = scheduler_current();
-    if (path[0] != '/' && thread != NULL && thread->process != NULL && thread->process->files.cwd != NULL)
-        start = thread->process->files.cwd;
+    if (path[0] != '/' && thread != NULL && thread->process != NULL)
+    {
+        vfs_node_t *cwd = process_cwd_get(thread->process);
+        if (cwd != NULL)
+            return cwd;
+    }
 
-    vfs_node_get(start);
-    return start;
+    vfs_node_get(vfs_root);
+    return vfs_root;
 }
 
 /**

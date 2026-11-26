@@ -61,4 +61,14 @@ file_t *file_get(file_t *file);
  */
 void file_put(file_t *file);
 
+/**
+ * @brief file_put for release_with: puts the file the variable holds, if any.
+ *
+ * @param file The variable (a file_t *, NULL when it holds nothing).
+ */
+static inline void file_put_ref(file_t **file)
+{
+    file_put(*file);
+}
+
 #endif /* _FS_FILE_H_ */
