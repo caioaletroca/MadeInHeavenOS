@@ -7,6 +7,9 @@
 // Unused kernel virtual range, reserved for self-tests
 #define KERNEL_SELFTEST_VIRTUAL_BASE 0xFFFF900000000000ULL
 
+// Kernel stacks, each with an unmapped guard page below it (mm/kernel_stack.c)
+#define KERNEL_STACK_AREA_BASE 0xFFFFA00000000000ULL
+
 // Physical range [0, KERNEL_DIRECT_MAP_SIZE) is mapped at KERNEL_VIRTUAL_ADDRESS
 #define KERNEL_DIRECT_MAP_SIZE 0x40000000ULL
 
