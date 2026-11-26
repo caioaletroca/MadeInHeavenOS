@@ -6,6 +6,7 @@
 #include <asm/irq_flags.h>
 #include <mm/kmalloc.h>
 #include <mm/kernel_stack.h>
+#include <mihos/errno.h>
 #include <panic.h>
 
 static spinlock_t tid_lock = SPINLOCK_INIT;
@@ -143,15 +144,15 @@ thread_t *thread_create(thread_entry_t entry, void *arg)
  * @param stack The kernel stack for the thread.
  * @param context The initial context for the thread.
  *
- * @return The added thread, or NULL on failure.
+ * @return The new thread's id, read before it can run, or -ENOMEM.
  */
-static thread_t *thread_user_add(process_t *process, thread_t *thread, void *stack, void *context)
+static long thread_user_add(process_t *process, thread_t *thread, void *stack, void *context)
 {
     if (context == NULL)
     {
         kernel_stack_free(stack);
         kfree(thread);
-        return NULL;
+        return -ENOMEM;
     }
 
     thread_setup(thread, stack, THREAD_STACK_SIZE, context);
@@ -168,13 +169,16 @@ static thread_t *thread_user_add(process_t *process, thread_t *thread, void *sta
         process->thread_count++;
     }
 
+    // Read now: once the scheduler has it, it may run, exit and be freed before we return
+    long id = thread->id;
+
     if (scheduler_add(thread) != 0)
         panic("thread_user_add: new thread rejected by the scheduler\n");
 
-    return thread;
+    return id;
 }
 
-thread_t *thread_create_user(process_t *process, uintptr_t entry, uintptr_t user_stack)
+long thread_create_user(process_t *process, uintptr_t entry, uintptr_t user_stack)
 {
     thread_t *thread = kzalloc(sizeof(thread_t));
     void *stack = kernel_stack_alloc();
@@ -189,7 +193,7 @@ thread_t *thread_create_user(process_t *process, uintptr_t entry, uintptr_t user
     return thread_user_add(process, thread, stack, context);
 }
 
-thread_t *thread_create_fork(process_t *process, thread_t *parent)
+long thread_create_fork(process_t *process, thread_t *parent)
 {
     thread_t *thread = kzalloc(sizeof(thread_t));
     void *stack = kernel_stack_alloc();
@@ -219,16 +223,6 @@ __attribute__((noreturn)) void thread_exit(void)
 
     thread_t *self = scheduler_current();
     self->state = THREAD_TERMINATED;
-
-    // Off its process's list: a signal must not wake a thread that is gone
-    if (self->process != NULL)
-    {
-        scoped_guard(spinlock, &self->process->lock)
-        {
-            list_remove(&self->process_link);
-            self->process->thread_count--;
-        }
-    }
 
     if (self->flags & THREAD_FLAG_OWNED)
     {

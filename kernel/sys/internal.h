@@ -74,6 +74,8 @@ long sys_geteuid(void);
 long sys_getgid(void);
 long sys_getegid(void);
 long sys_set_thread_pointer(uintptr_t pointer);
+long sys_thread_create(uintptr_t entry, uintptr_t stack);
+long sys_thread_exit(void);
 long sys_setpgid(long pid, long group);
 long sys_getpgid(long pid);
 long sys_setsid(void);

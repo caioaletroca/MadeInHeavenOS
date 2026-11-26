@@ -82,9 +82,10 @@ thread_t *thread_create(thread_entry_t entry, void *arg);
  * @param entry User address where execution starts.
  * @param user_stack Initial user stack pointer.
  *
- * @return Pointer to the new thread, or NULL on failure.
+ * @return The new thread's id, or -ENOMEM. Not the thread itself: it may run, exit and be
+ *         freed before the caller looks at it.
  */
-thread_t *thread_create_user(struct process *process, uintptr_t entry, uintptr_t user_stack);
+long thread_create_user(struct process *process, uintptr_t entry, uintptr_t user_stack);
 
 /**
  * @brief Create the thread of a forked process.
@@ -92,9 +93,9 @@ thread_t *thread_create_user(struct process *process, uintptr_t entry, uintptr_t
  * @param process The child process. The thread does not take ownership of it.
  * @param parent The calling thread, inside its fork system call.
  *
- * @return Pointer to the new thread, or NULL on failure.
+ * @return The new thread's id, or -ENOMEM.
  */
-thread_t *thread_create_fork(struct process *process, thread_t *parent);
+long thread_create_fork(struct process *process, thread_t *parent);
 
 /**
  * @brief Initialize a thread structure with the given stack, stack size, and entry point.

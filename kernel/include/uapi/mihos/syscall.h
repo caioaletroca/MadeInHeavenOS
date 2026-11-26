@@ -64,6 +64,8 @@
 #define SYS_FCHOWNAT 59
 #define SYS_UMASK 60
 #define SYS_GETTID 61
+#define SYS_THREAD_CREATE 62
+#define SYS_THREAD_EXIT 63
 
 // SYS_REBOOT commands
 #define REBOOT_HALT 0 // stop the CPU (no ACPI power off yet)

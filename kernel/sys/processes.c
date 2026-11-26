@@ -4,6 +4,7 @@
 #include <exec/exec.h>
 #include <sched/signal.h>
 #include <mihos/wait.h>
+#include <mihos/errno.h>
 
 // ---- Processes: exit, spawn, wait, pids ----
 
@@ -326,6 +327,36 @@ long sys_getgid(void)
 long sys_getegid(void)
 {
     return scheduler_current()->process->identity.egid;
+}
+
+/**
+ * thread_create(entry, stack): start a new thread in the calling process, sharing its memory,
+ * files and signal handlers. It enters user mode at entry with its stack pointer at stack and
+ * every other register zero, its thread pointer (TLS) 0: what it needs, the program puts on
+ * its stack (mlibc: the entry function, its argument and the thread's block).
+ *
+ * @param entry User address where the thread starts.
+ * @param stack Its initial stack pointer (the top of a stack the program allocated).
+ * @return The new thread's id, -EINVAL (entry or stack outside user memory: the CPU would
+ *         refuse the jump inside the kernel), or -ENOMEM.
+ */
+long sys_thread_create(uintptr_t entry, uintptr_t stack)
+{
+    if (entry >= USER_TOP || stack > USER_TOP)
+        return -EINVAL;
+
+    return thread_create_user(scheduler_current()->process, entry, stack);
+}
+
+/**
+ * thread_exit(): end the calling thread. The last thread of a process ends the process too,
+ * with status 0 (Linux's exit, not exit_group).
+ *
+ * @return Never.
+ */
+long sys_thread_exit(void)
+{
+    process_thread_exit(0);
 }
 
 /**

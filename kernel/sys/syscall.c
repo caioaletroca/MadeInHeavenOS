@@ -126,6 +126,10 @@ long syscall_dispatch(unsigned long number, unsigned long arg0, unsigned long ar
         return sys_umask((uint32_t)arg0);
     case SYS_GETTID:
         return sys_gettid();
+    case SYS_THREAD_CREATE:
+        return sys_thread_create((uintptr_t)arg0, (uintptr_t)arg1);
+    case SYS_THREAD_EXIT:
+        return sys_thread_exit();
     default:
         return -ENOSYS;
     }

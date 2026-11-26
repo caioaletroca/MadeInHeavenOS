@@ -293,6 +293,14 @@ long process_wait_child(process_t *parent, long pid, int options, process_t **ou
 uint32_t process_parent_pid(process_t *p);
 
 /**
+ * End the calling thread. The last thread of its process to end ends the process too, with
+ * status: its memory and files go, and its parent is told.
+ *
+ * @param status The process's exit status, if this is its last thread.
+ */
+__attribute__((noreturn)) void process_thread_exit(int status);
+
+/**
  * Exit the current process with the given status.
  *
  * @param status The exit status of the process.

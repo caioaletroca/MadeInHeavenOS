@@ -387,7 +387,7 @@ int process_start(process_t *p, uintptr_t entry, uintptr_t user_stack)
     if (p == NULL)
         return -1;
 
-    return thread_create_user(p, entry, user_stack) != NULL ? 0 : -1;
+    return thread_create_user(p, entry, user_stack) < 0 ? -1 : 0;
 }
 
 int process_start_fork(process_t *p, thread_t *parent)
@@ -395,7 +395,7 @@ int process_start_fork(process_t *p, thread_t *parent)
     if (p == NULL)
         return -1;
 
-    return thread_create_fork(p, parent) != NULL ? 0 : -1;
+    return thread_create_fork(p, parent) < 0 ? -1 : 0;
 }
 
 void process_files_inherit(process_t *child, process_t *parent)
@@ -590,8 +590,27 @@ uint32_t process_parent_pid(process_t *p)
 
 __attribute__((noreturn)) void process_exit(int status)
 {
+    // Until step 4 ends the other threads first, exit ends the calling thread alone
+    process_thread_exit(status);
+}
+
+__attribute__((noreturn)) void process_thread_exit(int status)
+{
     thread_t *thread = scheduler_current();
     process_t *current = thread->process;
+
+    // Off the list first, under the lock that counts: of two threads leaving at once, exactly
+    // one sees the count reach 0. A signal must not wake a thread that is gone
+    bool last;
+    scoped_guard(spinlock, &current->lock)
+    {
+        list_remove(&thread->process_link);
+        last = --current->thread_count == 0;
+    }
+
+    // The others keep the process: only this thread ends
+    if (!last)
+        thread_exit();
 
     // The memory goes now, on this process's own CPU time and before its parent can see it
     // exited (Linux's exit_mm). Left for the last process_release, it ran on the reaper:
