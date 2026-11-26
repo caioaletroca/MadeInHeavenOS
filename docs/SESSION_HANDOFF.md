@@ -3921,8 +3921,21 @@ sleep, semaphores, mutexes, reaper, input events + set 2 keyboard decoder.
           the same step. Files and nodes are put after the lock (a last put may sleep).
           `sys_file` keeps its name (the user's choice) but returns a reference: every caller
           holds it in `release_with(file_put_ref)`. `vfs_lookup_start` takes the cwd through
-          `process_cwd_get`. Gate: 49 of 49 on both boots, e2fsck clean.
-        - Next: step 2b, the address space's lock.
+          `process_cwd_get`. Gate: 49 of 49 on both boots (134 s live, 308 s from disk), e2fsck clean.
+        - Step 2b (2026-11-26, the user's, guided): `ff788a5` `address_space_t.lock`, a
+          mutex (copies, munmap and fork's clone are long; a spinlock would keep IRQs off
+          throughout). Public functions take it: `fault`, `write`/`fill`/`read` (across the
+          whole copy, so another thread's munmap cannot free a frame mid-copy), `reserve`,
+          `release`, `protect`, `clone` (the source). The mutex is not recursive, so the work
+          called from inside the lock is in static `fault_locked` (the copies) and
+          `release_locked` (reserve's MAP_FIXED). `map`, `unmap` and `range_free` take no lock
+          (`@note`: the caller holds it, or the space is not shared yet, as in the ELF loader);
+          `sys_brk` holds it around its check, map and new break. `futex_wait` takes the
+          space's mutex before `futex_lock` (a mutex may sleep, never under a spinlock), reads
+          with `address_space_read_locked`, and lets the mutex go before sleeping.
+          `address_space.h`'s comments all have `@param`/`@return` and the lock rule. Gate:
+          49 of 49 on both boots (134 s live, 308 s from disk), e2fsck clean.
+        - Next: step 3, `SYS_THREAD_CREATE`/`SYS_THREAD_EXIT`.
 - Phase B's hardware path (PCI enumeration, then AHCI/NVMe; GPT) waits until after phase D's
   prerequisites.
 
