@@ -37,11 +37,14 @@ AR := $(HOST)-ar
 OBJDUMP ?= $(HOST)-objdump
 RM := rm -rf
 
-CFLAGS := -O2 -g -std=gnu11 -Wall -Wextra $(ARCH_CFLAGS)
-# CFLAGS		+= -ffreestanding -mno-red-zone -Iinclude  -Wpacked -Wpadded
-# CFLAGS		+= -Wall -Werror -Wextra -Wparentheses -Wmissing-declarations -Wunreachable-code -Wunused 
-# CFLAGS		+= -Wmissing-field-initializers -Wmissing-prototypes -Wpointer-arith -Wswitch-enum
-# CFLAGS		+= -Wredundant-decls -Wshadow -Wstrict-prototypes -Wswitch-default -Wuninitialized
+CFLAGS := -O2 -g -std=gnu11 $(ARCH_CFLAGS)
+# Warnings are errors in the kernel and libk: our own code, kept at zero (user/ sets its own
+# CFLAGS). Left off as noise for a kernel: -Wpadded, -Wpacked (hardware layouts), -Wswitch-enum
+# and -Wswitch-default (-Wall's -Wswitch covers enums), -Wnull-dereference (optimizer guesses),
+# -Wcast-qual (strchr must drop const)
+CFLAGS += -Wall -Wextra -Werror
+CFLAGS += -Wstrict-prototypes -Wmissing-prototypes -Wmissing-declarations -Wredundant-decls
+CFLAGS += -Wshadow -Wpointer-arith -Wuninitialized -Wformat=2 -Wvla -Wundef
 CPPFLAGS = -Iinclude --sysroot=$(SYSROOT_DIR) -isystem $(INCLUDE_DIR)
 LDFLAGS = -fno-PIC --sysroot=$(SYSROOT_DIR) -L$(LIB_DIR)
 LDFLAGS_EXTRA := -nostdlib -lgcc
