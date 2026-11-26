@@ -12,6 +12,9 @@ long sys_brk(uintptr_t address)
     if (space == NULL)
         return -ENOMEM;
 
+    // The check for room, the mapping and the new break as one step
+    guard(mutex, &space->lock);
+
     uintptr_t limit = USER_MAP_TOP;
 
     if (address < space->heap_start || address > limit)

@@ -47,20 +47,29 @@ int futex_wait(struct address_space *space, uintptr_t address, uint32_t expected
     hlist_node_init(&waiter.bucket_link);
     wait_queue_init(&waiter.queue);
 
+    // The space's lock first (a mutex may sleep, so never under the spinlock): the word is read
+    // with nothing changing the space, and the lock is let go before sleeping, so the other
+    // threads can fault and copy meanwhile
+    mutex_lock(&space->lock);
     guard(spinlock, &futex_lock);
 
     // Check and queue under one lock. A waker changes the word first and takes this lock to
     // wake: either the word differs already here, or the wake finds us queued. The read may
     // map a page touched for the first time, but never sleeps
     uint32_t value;
-    if (address_space_read(space, address, &value, sizeof(value)) != 0)
-        return -EFAULT;
-    if (value != expected)
-        return -EAGAIN;
-    if (ticks == 0)
-        return -ETIMEDOUT;
+    int error = 0;
+    if (address_space_read_locked(space, address, &value, sizeof(value)) != 0)
+        error = -EFAULT;
+    else if (value != expected)
+        error = -EAGAIN;
+    else if (ticks == 0)
+        error = -ETIMEDOUT;
+    else
+        hlist_insert(futex_bucket(space, address), &waiter.bucket_link);
 
-    hlist_insert(futex_bucket(space, address), &waiter.bucket_link);
+    mutex_unlock(&space->lock);
+    if (error != 0)
+        return error;
 
     int result = ticks == FUTEX_NO_TIME_LIMIT ? wait_queue_sleep_interruptible(&waiter.queue, &futex_lock) : wait_queue_sleep_interruptible_timeout(&waiter.queue, &futex_lock, ticks);
 

@@ -104,6 +104,153 @@ static uintptr_t region_place(address_space_t *space, size_t size)
     return top >= bottom && top - bottom >= size ? top - size : 0;
 }
 
+/**
+ * address_space_fault's work, for a caller that holds space->lock: the copies, which hold it
+ * for the whole copy (the mutex is not recursive).
+ *
+ * @param space The address space.
+ * @param address An address inside the page.
+ * @param write Whether the access is a write.
+ * @return 0 if the access can go ahead, -1 if it cannot.
+ */
+static int fault_locked(address_space_t *space, uintptr_t address, bool write)
+{
+    uintptr_t page = ALIGN_DOWN(address, PAGE_SIZE);
+    physaddr_t physical;
+
+    if (arch_mmu_translate(space->root, page, &physical) == 0)
+    {
+        // A page made PROT_NONE keeps its frame, but no access reaches it: the kernel's
+        // copies come through here too, and the direct map would ignore the missing user bit
+        region_t *region = region_find(space, page);
+        if (region != NULL && region->protection == PROT_NONE)
+            return -1;
+
+        return write ? arch_mmu_prepare_write(space->root, page) : 0;
+    }
+
+    // The stack grows into its reservation
+    if (page >= USER_STACK_TOP - USER_STACK_MAX && page < USER_STACK_TOP)
+        return address_space_map(space, page, PAGE_SIZE, MMU_WRITE);
+
+    // A region's page touched for the first time, if its protection allows the access
+    region_t *region = region_find(space, page);
+    if (region == NULL || region->protection == PROT_NONE ||
+        (write && (region->protection & PROT_WRITE) == 0))
+        return -1;
+
+    return address_space_map(space, page, PAGE_SIZE, region_mmu_flags(region->protection));
+}
+
+/**
+ * address_space_release's work, for a caller that holds space->lock: address_space_reserve,
+ * whose MAP_FIXED replaces what was there (the mutex is not recursive).
+ *
+ * @param space The address space.
+ * @param address Page-aligned start, inside the user half.
+ * @param size Bytes to release (rounded up to whole pages).
+ * @return 0, -EINVAL (unaligned, empty or outside the user half) or -ENOMEM.
+ */
+static int release_locked(address_space_t *space, uintptr_t address, size_t size)
+{
+    if ((address & (PAGE_SIZE - 1)) != 0 || size == 0 || !address_space_range_valid(address, size))
+        return -EINVAL;
+
+    uintptr_t end = address + ALIGN_UP(size, PAGE_SIZE);
+
+    // Cutting the middle out of a region leaves two: the second is allocated first, so a
+    // failure changes nothing
+    region_t *spare = kmalloc(sizeof(region_t));
+    if (spare == NULL)
+        return -ENOMEM;
+
+    list_t *node, *next;
+    list_for_each_safe(node, next, &space->regions)
+    {
+        region_t *region = list_container(node, region_t, link);
+        if (region->start >= end)
+            break;
+        if (region->end <= address)
+            continue;
+
+        // Free the pages of this region inside the range (only those ever touched are mapped)
+        uintptr_t cut_start = MAX(region->start, address);
+        uintptr_t cut_end = MIN(region->end, end);
+        address_space_unmap(space, cut_start, cut_end - cut_start);
+
+        if (region->start < address && region->end > end) // the middle: both ends stay
+        {
+            region_split(region, end, spare);
+            region->end = address;
+            spare = NULL;
+            break;
+        }
+
+        if (region->start < address) // its tail
+            region->end = address;
+        else if (region->end > end) // its head
+            region->start = end;
+        else // all of it
+        {
+            list_remove(&region->link);
+            kfree(region);
+        }
+    }
+
+    kfree(spare); // NULL when used; kfree(NULL) does nothing
+    return 0;
+}
+
+int address_space_reserve(address_space_t *space, uintptr_t *address, size_t size, unsigned int protection, bool fixed)
+{
+    guard(mutex, &space->lock);
+
+    uintptr_t bottom = ALIGN_UP(space->brk, PAGE_SIZE);
+    uintptr_t start = *address;
+
+    if (size == 0)
+        return -EINVAL;
+    if (size > USER_MAP_TOP)
+        return -ENOMEM;
+    size = ALIGN_UP(size, PAGE_SIZE);
+
+    bool aligned = (start & (PAGE_SIZE - 1)) == 0;
+    bool inside = start >= bottom && start <= USER_MAP_TOP && size <= USER_MAP_TOP - start;
+
+    if (fixed)
+    {
+        if (!aligned)
+            return -EINVAL;
+        if (!inside)
+            return -ENOMEM;
+    }
+    else if (!aligned || !inside || !address_space_range_free(space, start, start + size))
+    {
+        start = region_place(space, size); // the address was only a hint
+        if (start == 0)
+            return -ENOMEM;
+    }
+
+    region_t *region = kmalloc(sizeof(region_t));
+    if (region == NULL)
+        return -ENOMEM;
+
+    // MAP_FIXED replaces whatever was there
+    if (fixed && release_locked(space, start, size) != 0)
+    {
+        kfree(region);
+        return -ENOMEM;
+    }
+
+    region->start = start;
+    region->end = start + size;
+    region->protection = protection;
+    region_insert(space, region);
+
+    *address = start;
+    return 0;
+}
+
 bool address_space_range_free(address_space_t *space, uintptr_t start, uintptr_t end)
 {
     list_t *node;
@@ -120,10 +267,19 @@ bool address_space_range_free(address_space_t *space, uintptr_t start, uintptr_t
 }
 
 /**
- * Copy data between the kernel and a user address space.
- * to_user: true if copying to the user space, false if copying from the user space.
- * as_user: true if the access should be treated as a user access (subject to faults), false otherwise.
- * Returns 0 on success, -1 on failure.
+ * Copy data between the kernel and a user address space, page by page through the direct
+ * map: the kernel never faults on user memory itself.
+ *
+ * @param space The address space, or NULL (fails).
+ * @param address User start, inside [USER_BASE, USER_TOP).
+ * @param data Kernel buffer.
+ * @param size Bytes to copy.
+ * @param to_user true to copy into user memory, false to copy out of it.
+ * @param as_user true to check each page as a program's access would (fault_locked maps
+ *                untouched pages, copies shared ones, refuses PROT_NONE); false for
+ *                address_space_fill, which writes read-only pages too.
+ * @return 0 on success, -1 if part of the range cannot be copied.
+ * @note The caller holds space->lock: no other thread may free a frame mid-copy.
  */
 static int address_space_copy(address_space_t *space, uintptr_t address, void *data, size_t size, bool to_user, bool as_user)
 {
@@ -145,7 +301,7 @@ static int address_space_copy(address_space_t *space, uintptr_t address, void *d
         // The kernel reaches the frame directly, so no fault will do this for it: what a
         // program's access would resolve has to happen here. Before the translate: this may
         // change the frame
-        if (as_user && address_space_fault(space, page, to_user) != 0)
+        if (as_user && fault_locked(space, page, to_user) != 0)
             return -1;
 
         if (arch_mmu_translate(space->root, page, &physical) != 0)
@@ -172,6 +328,7 @@ address_space_t *address_space_create(void)
     if (space == NULL)
         return NULL;
 
+    mutex_init(&space->lock);
     list_init(&space->regions);
     space->root = arch_mmu_root_create();
 
@@ -198,6 +355,9 @@ void address_space_destroy(address_space_t *space)
 
 address_space_t *address_space_clone(address_space_t *space)
 {
+    // The copy is new: only the source can change meanwhile
+    guard(mutex, &space->lock);
+
     address_space_t *copy = address_space_create();
     if (copy == NULL)
         return NULL;
@@ -285,106 +445,16 @@ int address_space_unmap(address_space_t *space, uintptr_t address, size_t size)
     return 0;
 }
 
-int address_space_reserve(address_space_t *space, uintptr_t *address, size_t size, unsigned int protection, bool fixed)
-{
-    uintptr_t bottom = ALIGN_UP(space->brk, PAGE_SIZE);
-    uintptr_t start = *address;
-
-    if (size == 0)
-        return -EINVAL;
-    if (size > USER_MAP_TOP)
-        return -ENOMEM;
-    size = ALIGN_UP(size, PAGE_SIZE);
-
-    bool aligned = (start & (PAGE_SIZE - 1)) == 0;
-    bool inside = start >= bottom && start <= USER_MAP_TOP && size <= USER_MAP_TOP - start;
-
-    if (fixed)
-    {
-        if (!aligned)
-            return -EINVAL;
-        if (!inside)
-            return -ENOMEM;
-    }
-    else if (!aligned || !inside || !address_space_range_free(space, start, start + size))
-    {
-        start = region_place(space, size); // the address was only a hint
-        if (start == 0)
-            return -ENOMEM;
-    }
-
-    region_t *region = kmalloc(sizeof(region_t));
-    if (region == NULL)
-        return -ENOMEM;
-
-    // MAP_FIXED replaces whatever was there
-    if (fixed && address_space_release(space, start, size) != 0)
-    {
-        kfree(region);
-        return -ENOMEM;
-    }
-
-    region->start = start;
-    region->end = start + size;
-    region->protection = protection;
-    region_insert(space, region);
-
-    *address = start;
-    return 0;
-}
-
 int address_space_release(address_space_t *space, uintptr_t address, size_t size)
 {
-    if ((address & (PAGE_SIZE - 1)) != 0 || size == 0 || !address_space_range_valid(address, size))
-        return -EINVAL;
-
-    uintptr_t end = address + ALIGN_UP(size, PAGE_SIZE);
-
-    // Cutting the middle out of a region leaves two: the second is allocated first, so a
-    // failure changes nothing
-    region_t *spare = kmalloc(sizeof(region_t));
-    if (spare == NULL)
-        return -ENOMEM;
-
-    list_t *node, *next;
-    list_for_each_safe(node, next, &space->regions)
-    {
-        region_t *region = list_container(node, region_t, link);
-        if (region->start >= end)
-            break;
-        if (region->end <= address)
-            continue;
-
-        // Free the pages of this region inside the range (only those ever touched are mapped)
-        uintptr_t cut_start = MAX(region->start, address);
-        uintptr_t cut_end = MIN(region->end, end);
-        address_space_unmap(space, cut_start, cut_end - cut_start);
-
-        if (region->start < address && region->end > end) // the middle: both ends stay
-        {
-            region_split(region, end, spare);
-            region->end = address;
-            spare = NULL;
-            break;
-        }
-
-        if (region->start < address) // its tail
-            region->end = address;
-        else if (region->end > end) // its head
-            region->start = end;
-        else // all of it
-        {
-            list_remove(&region->link);
-            kfree(region);
-        }
-    }
-
-    kfree(spare); // NULL when used; kfree(NULL) does nothing
-    return 0;
+    guard(mutex, &space->lock);
+    return release_locked(space, address, size);
 }
 
 int address_space_protect(address_space_t *space, uintptr_t address, size_t size, unsigned int protection)
 {
+    guard(mutex, &space->lock);
+
     if ((address & (PAGE_SIZE - 1)) != 0 || !address_space_range_valid(address, size))
         return -EINVAL;
     if (size == 0)
@@ -457,44 +527,38 @@ int address_space_protect(address_space_t *space, uintptr_t address, size_t size
 
 int address_space_fault(address_space_t *space, uintptr_t address, bool write)
 {
-    uintptr_t page = ALIGN_DOWN(address, PAGE_SIZE);
-    physaddr_t physical;
-
-    if (arch_mmu_translate(space->root, page, &physical) == 0)
-    {
-        // A page made PROT_NONE keeps its frame, but no access reaches it: the kernel's
-        // copies come through here too, and the direct map would ignore the missing user bit
-        region_t *region = region_find(space, page);
-        if (region != NULL && region->protection == PROT_NONE)
-            return -1;
-
-        return write ? arch_mmu_prepare_write(space->root, page) : 0;
-    }
-
-    // The stack grows into its reservation
-    if (page >= USER_STACK_TOP - USER_STACK_MAX && page < USER_STACK_TOP)
-        return address_space_map(space, page, PAGE_SIZE, MMU_WRITE);
-
-    // A region's page touched for the first time, if its protection allows the access
-    region_t *region = region_find(space, page);
-    if (region == NULL || region->protection == PROT_NONE ||
-        (write && (region->protection & PROT_WRITE) == 0))
-        return -1;
-
-    return address_space_map(space, page, PAGE_SIZE, region_mmu_flags(region->protection));
+    guard(mutex, &space->lock);
+    return fault_locked(space, address, write);
 }
 
 int address_space_write(address_space_t *space, uintptr_t address, const void *data, size_t size)
 {
+    if (space == NULL)
+        return -1;
+
+    guard(mutex, &space->lock);
     return address_space_copy(space, address, (void *)data, size, true, true);
 }
 
 int address_space_fill(address_space_t *space, uintptr_t address, const void *data, size_t size)
 {
+    if (space == NULL)
+        return -1;
+
+    guard(mutex, &space->lock);
     return address_space_copy(space, address, (void *)data, size, true, false);
 }
 
 int address_space_read(address_space_t *space, uintptr_t address, void *data, size_t size)
+{
+    if (space == NULL)
+        return -1;
+
+    guard(mutex, &space->lock);
+    return address_space_copy(space, address, data, size, false, true);
+}
+
+int address_space_read_locked(address_space_t *space, uintptr_t address, void *data, size_t size)
 {
     return address_space_copy(space, address, data, size, false, true);
 }
