@@ -3911,7 +3911,18 @@ sleep, semaphores, mutexes, reaper, input events + set 2 keyboard decoder.
           (not equal to the pid, unlike Linux's first thread; mlibc only needs it unique and
           nonzero). `d84301a` the `threads` test (gettid). Gate: 49 of 49 on both boots,
           e2fsck clean.
-        - Next: step 2, the locks.
+        - Step 2a (2026-11-26, the user's, guided): `b7807a7` the fd table and the cwd get
+          `process_files_t.lock` (a spinlock: `open`, `close_on_exec`, `cwd`; `umask` is one
+          word). Only `sched/process.c` touches them: `process_fd_get` (a reference of the
+          caller's own, so another thread's `close` cannot free a file in use),
+          `process_fd_remove` (close), `process_fd_replace` (dup2),
+          `process_fd_close_on_exec(_set)` (fcntl), `process_cwd_get`; `process_fd_install_from`
+          takes the close-on-exec flag, so `open(O_CLOEXEC)` and `F_DUPFD_CLOEXEC` set it in
+          the same step. Files and nodes are put after the lock (a last put may sleep).
+          `sys_file` keeps its name (the user's choice) but returns a reference: every caller
+          holds it in `release_with(file_put_ref)`. `vfs_lookup_start` takes the cwd through
+          `process_cwd_get`. Gate: 49 of 49 on both boots, e2fsck clean.
+        - Next: step 2b, the address space's lock.
 - Phase B's hardware path (PCI enumeration, then AHCI/NVMe; GPT) waits until after phase D's
   prerequisites.
 
