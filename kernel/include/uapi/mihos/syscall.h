@@ -66,6 +66,7 @@
 #define SYS_GETTID 61
 #define SYS_THREAD_CREATE 62
 #define SYS_THREAD_EXIT 63
+#define SYS_THREAD_KILL 64
 
 // SYS_REBOOT commands
 #define REBOOT_HALT 0 // stop the CPU (no ACPI power off yet)

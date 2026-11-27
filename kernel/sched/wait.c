@@ -13,7 +13,7 @@
  */
 static bool sleep_interrupted(thread_t *self)
 {
-    return signal_pending(self->process) || process_thread_must_end(self);
+    return signal_pending(self) || process_thread_must_end(self);
 }
 
 void wait_queue_init(wait_queue_t *queue)

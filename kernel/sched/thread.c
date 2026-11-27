@@ -76,6 +76,7 @@ static void thread_setup(thread_t *thread, void *stack, size_t stack_size, void 
     thread->timed_out = false;
     thread->process = NULL;
     thread->space = NULL;
+    thread->signals = (thread_signals_t){0};
     list_init(&thread->run_link);
     list_init(&thread->timeout_link);
     list_init(&thread->process_link);
@@ -159,6 +160,12 @@ static long thread_user_add(process_t *process, thread_t *thread, void *stack, v
     thread->flags |= THREAD_FLAG_OWNED;
     thread->process = process;
     thread->space = process->space;
+
+    // It blocks what its creator blocks (pthread_create, fork, spawn): the caller. At boot
+    // that is a kernel thread, which blocks nothing
+    thread_t *creator = scheduler_current();
+    if (creator != NULL)
+        thread->signals.blocked = creator->signals.blocked;
 
     // Every thread holds a reference to its process (the reaper drops it), and is
     // on its list before it can run

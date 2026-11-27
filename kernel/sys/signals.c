@@ -1,4 +1,5 @@
 #include <mihos/signal.h>
+#include <mihos/errno.h>
 #include <sched/signal.h>
 #include <arch/signal.h>
 #include "internal.h"
@@ -62,12 +63,32 @@ long sys_sigaction(int signal, uintptr_t action, uintptr_t old)
 }
 
 /**
- * sys_sigprocmask(how, set, old): examines or changes the set of blocked signals for the current process.
+ * thread_kill(tid, signal): sends a signal to one thread of the calling process (pthread_kill).
+ * That thread takes it, or keeps it while it blocks it. What it does is the process's action,
+ * so a fatal one still ends every thread. Signal 0 sends nothing and only checks that the
+ * thread exists.
+ *
+ * @return 0, -EINVAL (a bad id or signal), or -ESRCH (no such thread in this process).
+ */
+long sys_thread_kill(long tid, int signal)
+{
+    if (tid <= 0 || tid > UINT32_MAX || signal < 0 || signal >= NSIG)
+        return -EINVAL;
+
+    return signal_send_thread(scheduler_current()->process, (uint32_t)tid, signal);
+}
+
+/**
+ * sys_sigprocmask(how, set, old): examines or changes the signals the calling thread blocks.
+ * Each thread has its own mask (pthread_sigmask).
  */
 long sys_sigprocmask(int how, uintptr_t set, uintptr_t old)
 {
-    process_t *p = scheduler_current()->process;
-    sigset_t blocked = p->signals.blocked;
+    thread_t *thread = scheduler_current();
+
+    // Only this thread writes its mask, so it reads it without the lock
+    sigset_t current = thread->signals.blocked;
+    sigset_t blocked = current;
 
     if (set != 0)
     {
@@ -91,14 +112,10 @@ long sys_sigprocmask(int how, uintptr_t set, uintptr_t old)
         }
     }
 
-    if (old != 0)
-    {
-        sigset_t current = p->signals.blocked;
-        if (address_space_write(syscall_space(), old, &current, sizeof(current)) != 0)
-            return -EFAULT;
-    }
+    if (old != 0 && address_space_write(syscall_space(), old, &current, sizeof(current)) != 0)
+        return -EFAULT;
 
-    p->signals.blocked = blocked & ~SIGNAL_UNBLOCKABLE;
+    signal_mask_set(thread, blocked);
     return 0;
 }
 
@@ -126,17 +143,24 @@ long sys_sigreturn(void)
         return 0;
     }
 
-    p->signals.blocked = blocked & ~SIGNAL_UNBLOCKABLE;
+    signal_mask_set(thread, blocked);
     return result;
 }
 
 /**
- * sys_sigpending(set): returns the set of signals that are pending for the current process.
+ * sys_sigpending(set): returns the signals waiting for the calling thread because it blocks
+ * them: its own, and the process's.
  */
 long sys_sigpending(uintptr_t set)
 {
-    process_t *p = scheduler_current()->process;
-    sigset_t waiting = p->signals.pending & p->signals.blocked;
+    thread_t *thread = scheduler_current();
+    process_t *p = thread->process;
+    sigset_t waiting;
+
+    scoped_guard(spinlock, &p->lock)
+    {
+        waiting = (thread->signals.pending | p->signals.pending) & thread->signals.blocked;
+    }
 
     if (address_space_write(syscall_space(), set, &waiting, sizeof(waiting)) != 0)
         return -EFAULT;

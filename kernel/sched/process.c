@@ -804,6 +804,13 @@ void process_stop(int signal)
         }
     }
 
+    process_stop_wait();
+}
+
+void process_stop_wait(void)
+{
+    process_t *current = scheduler_current()->process;
+
     guard(spinlock, &current->lock);
     while (current->stop.stopped)
         wait_queue_sleep_locked(&current->stop.resume_waiters, &current->lock);

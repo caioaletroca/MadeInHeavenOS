@@ -6,6 +6,7 @@
 #include <sys/list.h>
 #include <asm/fpu.h>
 #include <mm/kernel_stack.h>
+#include <mihos/signal.h>
 
 typedef void (*thread_entry_t)(void *arg);
 
@@ -34,6 +35,16 @@ struct address_space;
 #define SYSCALL_NOT_RESTARTABLE (-1)
 
 /**
+ * A thread's own signals. Protected by its process's lock; the thread itself may read its
+ * own blocked without it (no one else writes it).
+ */
+typedef struct
+{
+    sigset_t pending; // sent to this thread alone (thread_kill, a fault, SIGPIPE)
+    sigset_t blocked; // its mask: these wait, here or in the process's pending
+} thread_signals_t;
+
+/**
  * @brief Thread structure representing a single thread in the system.
  */
 typedef struct thread
@@ -54,6 +65,7 @@ typedef struct thread
     struct process *process;     // The process this thread belongs to. The thread does not take ownership of it.
     fpu_state_t fpu;             // user threads: their vector registers while off the CPU
     uintptr_t thread_pointer;    // user threads: their TLS pointer (x86-64: the FS base), 0 if none
+    thread_signals_t signals;    // user threads: the mask and the signals sent to this thread
 
     list_t run_link;
     list_t timeout_link; // in the timeout queue during a timed wait; else points at itself

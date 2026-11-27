@@ -130,6 +130,8 @@ long syscall_dispatch(unsigned long number, unsigned long arg0, unsigned long ar
         return sys_thread_create((uintptr_t)arg0, (uintptr_t)arg1);
     case SYS_THREAD_EXIT:
         return sys_thread_exit();
+    case SYS_THREAD_KILL:
+        return sys_thread_kill((long)arg0, (int)arg1);
     default:
         return -ENOSYS;
     }

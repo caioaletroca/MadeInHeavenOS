@@ -72,13 +72,13 @@ typedef struct
 } process_ending_t;
 
 /**
- * Signals sent to the process and what it does with each. Protected by lock.
+ * Signals sent to the process and what it does with each. Each thread has its own mask
+ * (thread_t.signals). Protected by lock.
  */
 typedef struct
 {
-    sigset_t pending;               // one bit per signal sent and not yet acted on
-    sigset_t blocked;               // waits in pending while set here
-    struct sigaction actions[NSIG]; // zeroed: every signal starts as SIG_DFL
+    sigset_t pending;               // sent to the process: whichever thread does not block it takes it
+    struct sigaction actions[NSIG]; // shared by every thread; zeroed: every signal starts as SIG_DFL
 } process_signals_t;
 
 /**
@@ -441,10 +441,17 @@ bool process_group_in_session(uint32_t group, uint32_t session);
 bool process_session_leader_alive(uint32_t session);
 
 /**
- * Stop the current process: tell its parent, then sleep until SIGCONT or SIGKILL.
+ * Stop the current process: tell its parent, then sleep until SIGCONT or SIGKILL. Its other
+ * threads stop on their way back to user space (process_stop_wait).
  *
  * @param signal The signal that stopped it.
  */
 void process_stop(int signal);
+
+/**
+ * Sleep while the current process is stopped: how its other threads stop once one of them
+ * took a stop signal.
+ */
+void process_stop_wait(void);
 
 #endif // _SCHED_PROCESS_H

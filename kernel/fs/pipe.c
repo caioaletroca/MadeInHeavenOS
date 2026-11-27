@@ -89,7 +89,9 @@ static long pipe_write(file_t *file, const char *buf, size_t count)
 
         if (pipe->readers == 0)
         {
-            signal_send(scheduler_current()->process, SIGPIPE);
+            // To the thread that wrote, as Linux does: a handler runs where the write was
+            thread_t *self = scheduler_current();
+            signal_send_thread(self->process, self->id, SIGPIPE);
             return done > 0 ? (long)done : -EPIPE;
         }
 

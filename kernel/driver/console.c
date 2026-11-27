@@ -428,7 +428,7 @@ static long console_background_check(process_t *p, int signal)
         return 0;
 
     // Nobody would resume a read that refuses the signal. A shell taking the terminal back may
-    if (signal_refused(p, signal))
+    if (signal_refused(scheduler_current(), signal))
         return signal == SIGTTIN ? -EIO : 0;
 
     process_signal_group(group, signal);
