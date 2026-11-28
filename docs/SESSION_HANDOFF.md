@@ -59,7 +59,7 @@ Working x86-64 PC kernel with:
   `respawn <command>` (the shell entry) restarts it forever, printing `/etc/issue` before each
   start (getty's greeting; `user/etc/` is installed into the sysroot's `etc/`). Init never exits (the kernel panics)
 - **User test programs** in `user/tests/` (`hello`, `stdio`, `brk`, `malloc`, `abort`,
-  `stdin`, `args`, `spawn`, `printf`, `reboot`, `cxx`, `files`, `dirs`, `stat`, `tty`, `devices`, `ioctl`, `disks`, `ext2`, `cwd`, `dup`, `pipe`, `shell`, `fork`, `exec`, `cow`, `stack`, `signal`, `sigaction`, `groups`, `terminal`, `stop`, `termios`, `editing`, `history`, `string`, `vectors`, `time`, `calendar`, `streams`, `memory`, `interrupts`, `concurrent`, `tls`, `futex`, `threads`; `mlibc_hello` from `user/mlibc/`, on mlibc; `stdin_interactive` from a second GRUB entry), run by `/usr/tests/run`
+  `stdin`, `args`, `spawn`, `printf`, `reboot`, `cxx`, `files`, `dirs`, `stat`, `tty`, `devices`, `ioctl`, `disks`, `ext2`, `cwd`, `dup`, `pipe`, `shell`, `fork`, `exec`, `cow`, `stack`, `signal`, `sigaction`, `groups`, `terminal`, `stop`, `termios`, `editing`, `history`, `string`, `vectors`, `time`, `calendar`, `streams`, `memory`, `interrupts`, `concurrent`, `tls`, `futex`, `threads`, `cxx_threads`; `mlibc_hello` from `user/mlibc/`, on mlibc; `stdin_interactive` from a second GRUB entry), run by `/usr/tests/run`
 - **A shell** (`/bin/sh`, third GRUB entry): builtins `cd`/`exit`/`fg`/`help`/`history`/`jobs`/`pwd`, the
   directory in the prompt (`mihos:/mnt>`), a ring-buffer
   history with `!!`/`!n`/`!-n`, quotes and `\` escapes, `$?`/`$$`/`$NAME`, `PATH` search,
@@ -4006,8 +4006,24 @@ sleep, semaphores, mutexes, reaper, input events + set 2 keyboard decoder.
           overflowing into the guard page (`SIGSEGV`), main ending with `pthread_exit` while a
           worker writes on. Gate: 49 of 49 on both boots (86 s live, 274 s from disk),
           e2fsck clean.
-        - Next: libstdc++ with `--enable-threads=posix` (a toolchain rebuild: prove it in a
-          trial image first), then SMP.
+        - C++ threads (2026-11-28, mine, asked for so the Task Manager and the other apps
+          can be C++): `d8372c1` GCC configured with `--enable-threads=posix`
+          (`compilers/cross/src/build-gcc.sh`): libgcc and libstdc++ lock through mlibc's
+          pthreads (`gthr-posix.h`; the thread model was `single`). No change in the GCC
+          fork: the flag picks `gthr-posix.h`, and `pthread.h` is already among the sysroot's
+          headers when libgcc builds. libstdc++'s generic `os_defines.h` turns weak pthread
+          references off, so C++ programs link mlibc's pthreads and always take the locks.
+          The Dockerfile's GRUB tools step runs `apt-get update` itself (the first layer's
+          cached lists named Debian files since replaced: 404). Proven in a trial image first
+          (gate 50 of 50), then the real one. `d9c31d4` `tests/cxx_threads`: `std::thread`
+          start and join, `std::mutex` keeping 4 × 100000 counts with yields inside,
+          `std::condition_variable` handing over 1..100, a slow local static reached by four
+          threads built once (with `single` its guard took no lock: a recursive-init abort),
+          `shared_ptr` counts across threads, `std::async` with a value and an exception, a
+          `thread_local` destroyed at thread end. Gate: 50 of 50 on both boots (82 s live,
+          307 s from disk), e2fsck clean. **The threads milestone is done.**
+        - Next: SMP. (Phase F's GUI order is in the roadmap's "Graphics" section; the
+          throwaway framebuffer pixel test can come at any point.)
 - Phase B's hardware path (PCI enumeration, then AHCI/NVMe; GPT) waits until after phase D's
   prerequisites.
 
@@ -4157,9 +4173,7 @@ A stub `riscv64`/`qemu-virt` (or custom CPU) target implementing the contracts w
   `internal/`, the hosted headers), unbuilt since D10d: kept by choice for the least change.
   Deleting it leaves libk with what the kernel uses (`string`, `vsnprintf`, `stdint.h`,
   `stdbool.h`, `sys/list.h`, `sys/hashtable.h`).
-- libstdc++ (D10e): thread model `single`, so no `std::thread`, `std::mutex` or
-  `std::async` until kernel threads and pthreads (rebuild GCC with `--enable-threads=posix`
-  then); no `/dev/urandom`, so `std::random_device` only has rdrand; it is also built for
+- libstdc++ (D10e): no `/dev/urandom`, so `std::random_device` only has rdrand; it is also built for
   the `no-red-zone` multilib, which only the kernel uses (wasted build time); the image
   keeps GCC's build tree in a layer (libstdc++ is built from it), making the image larger.
 - The kernel's `crti.S`/`crtn.S` and `boot64.S`'s `call _init` are left from the osdev
