@@ -3968,7 +3968,28 @@ sleep, semaphores, mutexes, reaper, input events + set 2 keyboard decoder.
           new image writes to (not a timer, which the exec's own loading could outlast; the
           pipes sit at fds 10-13: a process has 16, so dup2 to 20 failed). Gate:
           49 of 49 on both boots (137 s live, 379 s from disk), e2fsck clean.
-        - Next: step 5, a signal mask per thread, delivery to one thread, `pthread_kill`.
+        - Step 5 (2026-11-27, the user's, guided): `51d1c49` `thread_t.signals`
+          (`pending`, `blocked`): the mask is per thread, the actions stay per process. A new
+          thread copies its creator's mask in `thread_user_add` (pthread_create, fork, spawn).
+          Two pending sets: the process's (`signal_send`: `signal_taker_locked` picks a thread
+          that does not block it, an interruptible one first, and wakes it) and the thread's
+          (`thread_kill`, `SYS_THREAD_KILL` 64 = pthread_kill/tgkill; faults through
+          `signal_force`; SIGPIPE to the writing thread). `signal_take` reads and clears a bit
+          in one step under the process lock, the thread's own first; masks change through
+          `signal_mask_set` under it. A stop stops every thread: `signal_deliver` sees
+          `p->stop.stopped`, restarts the system call and waits in `process_stop_wait`.
+          `sigprocmask`, `sigreturn` and `sigpending` act on the calling thread. No retarget is
+          needed when a thread blocks a signal: every interruptible sleep checks
+          `signal_pending` first. `c2922c0` the `threads` test: a worker starts with main's
+          mask; `kill` reaches the worker while main blocks it; `thread_kill` to main waits in
+          `sigpending` and runs in main once unblocked; one to the worker runs there; bad ids
+          and signals fail; a stopped child's spinning worker sees a gap of at least 100 ms
+          while the parent holds it stopped for 200 ms. Gate: 49 of 49 on both boots (109 s
+          live, 401 s from disk), e2fsck clean.
+        - Next: step 6, mlibc sysdeps (`Clone`, `ThreadExit`, `PrepareStack`, the tid,
+          `thread.S`, zinnia's `thread.cpp` as the template; `sys_thread_sigmask` to
+          `SYS_SIGPROCMASK`, `sys_tgkill` to `SYS_THREAD_KILL`) and pthreads in the `threads`
+          test.
 - Phase B's hardware path (PCI enumeration, then AHCI/NVMe; GPT) waits until after phase D's
   prerequisites.
 
@@ -4313,8 +4334,10 @@ A stub `riscv64`/`qemu-virt` (or custom CPU) target implementing the contracts w
 - `input.c`'s event ring still uses `irq_save` (could get an `input_lock` like the console).
 - No `in_interrupt()` guard: blocking from an IRQ handler is not detected.
 - No `thread_join`; a `thread_t *` from `thread_create` is only valid until that thread exits.
-- A stop signal (SIGSTOP, SIGTSTP, ...) stops only the thread that takes it, not the process's
-  other threads (threads step 5, with per-thread signals).
+- A stop is reported to the parent (`waitpid` with WUNTRACED) as soon as the thread that took
+  it stops, before the other threads have stopped (Linux reports it once all have).
+- A thread stopped while a handled signal also woke it restarts its system call instead of
+  returning EINTR to run the handler.
 - The first ending of a process wins: an `exit` in another thread during an `exec`'s wait for
   the others ends only that thread, and the exec goes on (Linux aborts the exec instead).
 - Ending the other threads relies on one CPU: "check the flag, then sleep" is atomic only
