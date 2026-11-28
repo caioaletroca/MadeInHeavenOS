@@ -14,6 +14,8 @@ rebuilt for it. Concretely, in rough order:
 - networking
 - a framebuffer GUI with windows, written in C++
 - modern runtimes: QuickJS first, Node.js as the final boss
+- big desktop software ported, not rewritten: Firefox and VSCode (Electron) as the bosses after
+  Node, through the Wayland line (see "Graphics")
 - installation onto a hard drive, real hardware
 - installing software with a package manager, from packages published on GitHub (see "Packages")
 
@@ -42,7 +44,7 @@ is borrowed.
 | filesystem drivers (ext2/ext4 is a format, the driver is ours) | GCC, binutils, make |
 | `init`, system services | busybox/coreutils, editors |
 | shell (ours, and/or a port of dash) | Lua, Python, QuickJS → Node |
-| window server, GUI toolkit, native apps (C++) | FreeType, zlib, libpng, SDL, later Mesa |
+| window server (a compositor speaking Wayland), GUI toolkit, native apps (C++): terminal, Task Manager, File Explorer | FreeType, zlib, libpng, SDL, xkbcommon, libwayland-client, later GTK, Mesa, Firefox, Electron |
 | installer, boot | GRUB (until an own bootloader) |
 | PCI enumeration, disk/USB/network drivers | ACPI tables and AML (uACPI or ACPICA) |
 | | a USB host stack, if writing our own isn't worth it (CherryUSB to evaluate first) |
@@ -71,6 +73,44 @@ revisiting the microkernel question once user space existed).
   (ATA, partitions, cache, ext2, VFS, devfs) would be rewritten as servers. The cost of a
   microkernel is the IPC hops between components (app → VFS → ext2 → driver), not the drivers
   touching hardware.
+
+## Graphics: our compositor, Wayland's language
+
+Decided 2026-11-27, before phase F. **The window server is ours, and the protocol it speaks
+is Wayland**, a freedesktop.org standard: XML files describing messages between apps (clients)
+and the compositor (server) over a Unix socket. Wayland is to the GUI what POSIX is to line ②
+and ext2 to the disk: a standard we implement with our own design underneath. GTK, Qt, SDL,
+Firefox and Chromium (Electron) already speak it, so they need no new display backend.
+
+**How it works:** each app draws its window into its own buffer in shared memory and tells the
+compositor which rectangle changed; the compositor stacks every window on the screen with the
+cursor and decorations. Input goes the other way: the kernel hands mouse and keyboard events to
+the compositor, which sends them to the window under the cursor or with focus. Everything above
+the kernel is user space (as `startx` starts the X server, an ordinary process, on Linux).
+
+**What the kernel provides, all POSIX:** the framebuffer as a device a program can `mmap` (from
+the Multiboot2 framebuffer tag), mouse and keyboard events (PS/2 first, USB HID on real
+hardware), Unix domain sockets with fd passing (`SCM_RIGHTS`), shared memory a process can hand
+to another as an fd (`shm_open`; `memfd` as mlibc's name for the same), and `poll`. None of it
+needs a NIC, so phase F does not wait for phase E.
+
+**What is not needed:** Linux's GPU buffer sharing (DRM/KMS, GBM, dmabuf) is optional; Wayland's
+baseline is `wl_shm` (CPU-drawn shared memory), which every compositor supports. libinput and
+evdev are how Linux compositors read input; ours reads it the way we design. The compositor's
+side of the protocol may be our own code (the wire format is small: object id, opcode, length,
+arguments) rather than `libwayland-server`; apps keep the standard `libwayland-client`.
+
+**Linux-only APIs at line ②** (`epoll`, `eventfd`, `memfd`), which big software uses everywhere:
+offered by name in mlibc, built on syscalls of our own design (FreeBSD does the same with
+`epoll-shim` over `kqueue`). Line ① stays ours. `/proc` is a file-layout API: ours may differ,
+at the cost of patching the few ported tools that read it (`ps`, `top`); the Task Manager is ours.
+
+**Order inside phase F:** a throwaway pixel test in the kernel (the Multiboot2 framebuffer, a
+second GRUB entry, the text console kept) → the kernel pieces above → our compositor and one
+test client → our toolkit with FreeType → native apps (terminal, Task Manager, File Explorer;
+later a GUI installer) → ports (SDL, then the GTK stack and Mesa's software renderer). Firefox and
+VSCode come last: they also need networking (E), Node (VSCode), and dynamic linking (shared
+libraries, `dlopen`), which no phase lists yet.
 
 ## The libc plan
 
@@ -107,8 +147,8 @@ badly is a reason to move the switch earlier.
 | **C** | POSIX process model | `fork` (copy-on-write), `execve`, `waitpid`, signals, pipes, `dup2`, ~~`chdir`~~ (done early, with `getcwd` and the shell's `cd`), TTY/termios (raw mode), process groups | real shells (dash), busybox, editors; a clock and time; files in stdio |
 | **D** | Porting platform | **mlibc + toolchain rebuild (libstdc++)**, `mmap`/`mprotect`, pthreads + futex, TLS, clocks, SMP | **Lua** (the first port, `ports/lua/`), **self-hosting** GCC/binutils/make, Python, QuickJS |
 | **E** | Network | NIC driver (virtio-net/e1000), TCP/IP (own or lwIP), sockets, `poll` | networked software; with D, Node.js |
-| **F** | Graphics | framebuffer (Multiboot2 tag), mouse, user-space compositor/window server (C++), FreeType, GUI toolkit | windows, GUI apps, an IDE inside MiHOS |
-| **G** | Real installation | installer, bootloader on disk, UEFI | MiHOS on real hardware |
+| **F** | Graphics | framebuffer (Multiboot2 tag) as an `mmap`-able device, mouse, Unix sockets with fd passing, shared memory, `poll`; our compositor speaking Wayland (C++), FreeType, our GUI toolkit; terminal, Task Manager, File Explorer | windows, native GUI apps, ported Wayland apps (SDL, GTK); with D, E and dynamic linking, Firefox and VSCode |
+| **G** | Real installation | installer (command line first, the whole installer loaded by GRUB into memory from a USB stick; a GUI one after F), bootloader on disk, UEFI | MiHOS on real hardware |
 
 Sizing: A–C is the classic hobby-OS arc. D (self-hosting) is the big milestone. Node.js needs D and E
 together (C++17 libstdc++, pthreads, executable `mmap` for V8's JIT, signals, sockets, libuv).
