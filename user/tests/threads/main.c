@@ -30,6 +30,11 @@
  * run on in the new program (the same binary here, at the same addresses). The
  * worker waits in the kernel for a byte only the new image sends; the new image
  * sends it and checks that nothing answers.
+ *
+ * Each thread has its own signal mask, and a new thread starts with its
+ * creator's. A signal sent to the process goes to a thread that does not block
+ * it; thread_kill (pthread_kill) sends one to a single thread, which keeps it
+ * while it blocks it. A stop signal stops every thread, whichever one took it.
  */
 
 #define WORKER_STACK_SIZE 16384
@@ -336,6 +341,186 @@ static void exec_ends_other_threads(void)
     CHECK(WEXITSTATUS(status) == 0);            // the new program ran alone
 }
 
+// ---- Signals: a mask per thread, and which thread takes a signal ----
+
+#define SIGNAL_BIT(signal) (1ull << ((signal) - 1)) // the kernel's mask: bit n-1 is signal n
+#define NOT_HANDLED_MS 100                          // how long a signal that must wait is given
+
+static uint8_t signal_stack[WORKER_STACK_SIZE] __attribute__((aligned(16)));
+static volatile int handled;          // how many times on_signal ran
+static volatile long handled_by;      // the thread it last ran in
+static volatile int signal_worker_up; // a futex word: 1 once the worker has set its mask
+static volatile int signal_worker_stop;
+static volatile long signal_worker_tid;
+static volatile uint64_t inherited; // the mask the worker started with
+
+static void on_signal(int signal)
+{
+    (void)signal;
+    handled_by = raw_call(SYS_GETTID, 0, 0, 0);
+    handled++;
+}
+
+// Blocks nothing, then sleeps in the kernel, where a signal wakes it, until told to stop
+static __attribute__((noreturn)) void signal_worker(void)
+{
+    uint64_t none = 0;
+    uint64_t old = 0;
+    raw_call(SYS_SIGPROCMASK, SIG_SETMASK, (long)&none, (long)&old);
+    inherited = old;
+    signal_worker_tid = raw_call(SYS_GETTID, 0, 0, 0);
+
+    signal_worker_up = 1;
+    raw_call(SYS_FUTEX_WAKE, (long)&signal_worker_up, 1, 0);
+
+    while (signal_worker_stop == 0)
+        raw_call(SYS_FUTEX_WAIT, (long)&signal_worker_stop, 0, 0);
+    raw_thread_exit();
+}
+
+// Whether on_signal has run count times within ms milliseconds
+static bool handled_within(int count, int ms)
+{
+    struct timespec tick = {0, 10 * 1000000L};
+    for (int waited = 0; handled < count && waited < ms; waited += 10)
+        nanosleep(&tick, NULL);
+    return handled >= count;
+}
+
+static long thread_kill(long tid, int signal)
+{
+    return test_syscall(SYS_THREAD_KILL, tid, signal, 0);
+}
+
+static void signals_reach_one_thread(void)
+{
+    struct sigaction action = {0};
+    action.sa_handler = on_signal;
+    sigemptyset(&action.sa_mask);
+    CHECK(sigaction(SIGUSR1, &action, NULL) == 0);
+    CHECK(sigaction(SIGUSR2, &action, NULL) == 0);
+
+    sigset_t both;
+    sigemptyset(&both);
+    sigaddset(&both, SIGUSR1);
+    sigaddset(&both, SIGUSR2);
+    CHECK(sigprocmask(SIG_BLOCK, &both, NULL) == 0);
+
+    long main_tid = test_syscall(SYS_GETTID, 0, 0, 0);
+    CHECK(start(signal_worker, signal_stack));
+    while (signal_worker_up == 0)
+        test_syscall(SYS_FUTEX_WAIT, (long)&signal_worker_up, 0, 0);
+
+    // It started with main's mask, and changing its own left main's alone
+    CHECK((inherited & SIGNAL_BIT(SIGUSR1)) != 0 && (inherited & SIGNAL_BIT(SIGUSR2)) != 0);
+    sigset_t now;
+    CHECK(sigprocmask(SIG_BLOCK, NULL, &now) == 0);
+    CHECK(sigismember(&now, SIGUSR1) == 1);
+
+    // To the process: main blocks it, so the worker takes it, woken from its futex
+    CHECK(kill(getpid(), SIGUSR1) == 0);
+    CHECK(handled_within(1, 1000));
+    CHECK(handled_by == signal_worker_tid);
+
+    // To main alone, which blocks it: it waits for main, and the worker does not take it
+    CHECK(thread_kill(main_tid, SIGUSR2) == 0);
+    CHECK(!handled_within(2, NOT_HANDLED_MS));
+    sigset_t waiting;
+    CHECK(sigpending(&waiting) == 0);
+    CHECK(sigismember(&waiting, SIGUSR2) == 1);
+
+    // Unblocked, it runs in main at once, on the way out of sigprocmask
+    CHECK(sigprocmask(SIG_UNBLOCK, &both, NULL) == 0);
+    CHECK(handled == 2);
+    CHECK(handled_by == main_tid);
+
+    // To the worker alone, though main blocks nothing now
+    CHECK(thread_kill(signal_worker_tid, SIGUSR2) == 0);
+    CHECK(handled_within(3, 1000));
+    CHECK(handled_by == signal_worker_tid);
+
+    // Signal 0 only checks the thread is there; a thread of another process is not found
+    CHECK(thread_kill(signal_worker_tid, 0) == 0);
+    CHECK(thread_kill(0, SIGUSR1) == -1 && errno == EINVAL);
+    CHECK(thread_kill(main_tid, 64) == -1 && errno == EINVAL); // signals stop at 31
+    CHECK(thread_kill(1, SIGUSR1) == -1 && errno == ESRCH);    // id 1 went to a kernel thread at boot
+
+    signal_worker_stop = 1;
+    test_syscall(SYS_FUTEX_WAKE, (long)&signal_worker_stop, 1, 0);
+
+    action.sa_handler = SIG_DFL;
+    CHECK(sigaction(SIGUSR1, &action, NULL) == 0);
+    CHECK(sigaction(SIGUSR2, &action, NULL) == 0);
+}
+
+// ---- A stop signal stops every thread ----
+
+#define STOP_MS 200 // how long the parent keeps the child stopped
+
+static uint8_t timing_stack[WORKER_STACK_SIZE] __attribute__((aligned(16)));
+static volatile long longest_gap_ms;
+static volatile int timing_worker_up; // a futex word: 1 once the worker has read the clock
+
+// CLOCK_MONOTONIC is 1 in both mlibc and the kernel
+static long now_ms(void)
+{
+    struct timespec now;
+    raw_call(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, (long)&now, 0);
+    return now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+// Reads the clock over and over, a system call each time, and keeps the longest gap between
+// two reads: the longest it did not run
+static __attribute__((noreturn)) void timing_worker(void)
+{
+    long last = now_ms();
+    timing_worker_up = 1;
+    raw_call(SYS_FUTEX_WAKE, (long)&timing_worker_up, 1, 0);
+
+    for (;;)
+    {
+        long now = now_ms();
+        if (now - last > longest_gap_ms)
+            longest_gap_ms = now - last;
+        last = now;
+    }
+}
+
+static void stop_stops_every_thread(void)
+{
+    pid_t pid = fork();
+    if (pid == 0)
+    {
+        if (!start(timing_worker, timing_stack))
+            _exit(SETUP_FAILED);
+
+        // A new thread first runs when main gives up the CPU: until it has read the clock
+        // once, a stop before it ran shows no gap
+        while (timing_worker_up == 0)
+            raw_call(SYS_FUTEX_WAIT, (long)&timing_worker_up, 0, 0);
+
+        // Whichever thread takes it, both stop until the parent's SIGCONT
+        raw_call(SYS_KILL, raw_call(SYS_GETPID, 0, 0, 0), SIGSTOP, 0);
+
+        // The worker runs again meanwhile, and records how long it was stopped
+        struct timespec pause = {0, WORKER_SLEEP_MS * 1000000L};
+        raw_call(SYS_NANOSLEEP, (long)&pause, 0, 0);
+        raw_call(SYS_EXIT, longest_gap_ms >= STOP_MS / 2 ? 0 : 1, 0, 0);
+    }
+
+    int status = 0;
+    CHECK(waitpid(pid, &status, WUNTRACED) == pid && WIFSTOPPED(status));
+
+    struct timespec pause = {0, STOP_MS * 1000000L};
+    nanosleep(&pause, NULL);
+    CHECK(kill(pid, SIGCONT) == 0);
+
+    status = status_of(pid);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) != SETUP_FAILED); // the worker was there
+    CHECK(WEXITSTATUS(status) == 0);            // and it stopped too
+}
+
 // ---- gettid ----
 
 static long thread_id(void)
@@ -401,6 +586,8 @@ int main(int argc, char **argv)
     exit_ends_every_thread();
     fatal_signal_ends_every_thread();
     exec_ends_other_threads();
+    signals_reach_one_thread();
+    stop_stops_every_thread();
 
     return test_status();
 }
