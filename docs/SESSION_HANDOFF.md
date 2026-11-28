@@ -3986,10 +3986,28 @@ sleep, semaphores, mutexes, reaper, input events + set 2 keyboard decoder.
           and signals fail; a stopped child's spinning worker sees a gap of at least 100 ms
           while the parent holds it stopped for 200 ms. Gate: 49 of 49 on both boots (109 s
           live, 401 s from disk), e2fsck clean.
-        - Next: step 6, mlibc sysdeps (`Clone`, `ThreadExit`, `PrepareStack`, the tid,
-          `thread.S`, zinnia's `thread.cpp` as the template; `sys_thread_sigmask` to
-          `SYS_SIGPROCMASK`, `sys_tgkill` to `SYS_THREAD_KILL`) and pthreads in the `threads`
-          test.
+        - Step 6 (2026-11-27, the user's, guided): the fork's `bc6455ea` (bumped here in
+          `8090d14`), on zinnia's model. `PrepareStack` maps the stack (2 MiB unless the
+          attributes say otherwise) with a `PROT_NONE` guard page below it, and pushes the
+          function, its argument and the TCB on the 16-aligned top; `Clone` is
+          `SYS_THREAD_CREATE` at `__mlibc_start_thread` (`sysdeps/mihos/thread.S`), which pops
+          them into rdi, rsi, rdx and calls `__mlibc_enter_thread` (`sysdeps.cpp`): `TcbSet`,
+          then a futex wait until the creator has stored the tid in the TCB (the new thread may
+          run first), then the function and `mlibc::thread_exit`. `ThreadExit` is
+          `SYS_THREAD_EXIT`; `FutexTid` is `SYS_GETTID` (mlibc reads it for the main thread's
+          and a fork child's tid; without it, 1, a kernel thread's); `Tgkill` is
+          `SYS_THREAD_KILL` (another pid is `ESRCH`); `Yield` is `SYS_YIELD`. No
+          `ThreadSigmask`: `pthread_sigmask` falls back to `Sigprocmask`, per thread since step
+          5. The tags are listed in `MihosSysdepTags` (`include/mlibc/sysdeps.hpp`). Static
+          programs need no `-pthread` (mlibc's `libpthread` is empty). `797f877` the
+          `threads` test: own `errno` and `__thread` per thread, a mutex under contention (4 ×
+          100000 with yields inside), a condition variable handing over 1..100,
+          `pthread_kill` to main and to a worker, `pthread_sigmask` per thread, a 64 KiB stack
+          overflowing into the guard page (`SIGSEGV`), main ending with `pthread_exit` while a
+          worker writes on. Gate: 49 of 49 on both boots (86 s live, 274 s from disk),
+          e2fsck clean.
+        - Next: libstdc++ with `--enable-threads=posix` (a toolchain rebuild: prove it in a
+          trial image first), then SMP.
 - Phase B's hardware path (PCI enumeration, then AHCI/NVMe; GPT) waits until after phase D's
   prerequisites.
 
@@ -4334,6 +4352,13 @@ A stub `riscv64`/`qemu-virt` (or custom CPU) target implementing the contracts w
 - `input.c`'s event ring still uses `irq_save` (could get an `input_lock` like the console).
 - No `in_interrupt()` guard: blocking from an IRQ handler is not detected.
 - No `thread_join`; a `thread_t *` from `thread_create` is only valid until that thread exits.
+- mlibc never frees a thread's TCB or stack (its own TODOs in `thread_join` and for detached
+  threads): each thread created leaks its stack (2 MiB by default) and TCB.
+- When the last thread ends with `pthread_exit`, the kernel ends the process with status 0 but
+  mlibc does not call `exit(0)` (its TODO): no `atexit` handlers, stdio buffers not flushed
+  (glibc calls `exit(0)` there).
+- mlibc ignores `pthread_attr_setsigmask_np` and the cpuset attribute (it logs a line): a new
+  thread always takes its creator's mask.
 - A stop is reported to the parent (`waitpid` with WUNTRACED) as soon as the thread that took
   it stops, before the other threads have stopped (Linux reports it once all have).
 - A thread stopped while a handled signal also woke it restarts its system call instead of
