@@ -48,8 +48,10 @@ RUN sed -i 's/\r$//' /usr/local/src/build-libstdc++.sh \
 
 CMD ["/bin/bash"]
 
-# Install tools for grub
-RUN apt-get install -y xorriso grub-pc-bin grub-common
+# Install tools for grub. apt-get update in the same step: the lists from the
+# first layer are cached, and once Debian replaces a package they name files
+# that are gone (404)
+RUN apt-get update && apt-get install -y xorriso grub-pc-bin grub-common
 
 # mke2fs (-d) builds the test disk image (disk.img) from disk/
 RUN apt-get update && apt-get install -y e2fsprogs
