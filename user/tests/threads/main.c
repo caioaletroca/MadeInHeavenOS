@@ -1,5 +1,7 @@
 #include <sys/wait.h>
 #include <mihos/syscall.h>
+#include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -35,6 +37,14 @@
  * creator's. A signal sent to the process goes to a thread that does not block
  * it; thread_kill (pthread_kill) sends one to a single thread, which keeps it
  * while it blocks it. A stop signal stops every thread, whichever one took it.
+ *
+ * Then pthreads, mlibc's threads on the kernel's: each thread has its own TLS
+ * (errno, __thread), a mutex keeps counts whole while its holder gives the CPU
+ * away, a condition variable hands values from one thread to another,
+ * pthread_kill reaches main (mlibc must know main's real tid) and a worker,
+ * pthread_sigmask changes one thread's mask, a stack overflow hits the guard
+ * page, and main may end with pthread_exit while a worker goes on. Only main
+ * runs CHECK: test_failures is not shared safely.
  */
 
 #define WORKER_STACK_SIZE 16384
@@ -521,6 +531,245 @@ static void stop_stops_every_thread(void)
     CHECK(WEXITSTATUS(status) == 0);            // and it stopped too
 }
 
+// ---- pthreads: mlibc's threads on the kernel's ----
+
+#define COUNTING_THREADS 4
+#define COUNTS_EACH 100000
+#define HANDED_OVER 100         // values one thread hands to another, 1..100
+#define SMALL_STACK (64 * 1024) // the overflowing thread's, so it reaches the guard fast
+
+static __thread int per_thread = 1; // each thread starts with its own copy
+
+struct worker_report
+{
+    long tid;
+    int per_thread;
+    int error; // its errno, after it set it
+};
+
+static void *report_worker(void *argument)
+{
+    struct worker_report *report = argument;
+    per_thread++;
+    errno = EDOM;
+    report->tid = test_syscall(SYS_GETTID, 0, 0, 0);
+    report->per_thread = per_thread;
+    report->error = errno;
+    return report;
+}
+
+static void create_and_join(void)
+{
+    struct worker_report report = {0};
+    pthread_t worker;
+    errno = ERANGE;
+    CHECK(pthread_create(&worker, NULL, report_worker, &report) == 0);
+
+    void *result = NULL;
+    CHECK(pthread_join(worker, &result) == 0);
+    CHECK(result == &report);
+
+    CHECK(report.tid > 0 && report.tid != test_syscall(SYS_GETTID, 0, 0, 0));
+    CHECK(report.per_thread == 2 && per_thread == 1); // its own __thread copy
+    CHECK(report.error == EDOM && errno != EDOM);      // its own errno
+}
+
+static pthread_mutex_t counter_lock = PTHREAD_MUTEX_INITIALIZER;
+static long counter;
+
+static void *counting_worker(void *argument)
+{
+    (void)argument;
+    for (int i = 0; i < COUNTS_EACH; i++)
+    {
+        pthread_mutex_lock(&counter_lock);
+        long seen = counter;
+
+        // Now and then give the CPU away between the read and the write: the others find
+        // the lock taken and sleep on it, and a broken lock would lose counts here
+        if (i % 1000 == 0)
+            sched_yield();
+
+        counter = seen + 1;
+        pthread_mutex_unlock(&counter_lock);
+    }
+    return NULL;
+}
+
+static void mutex_keeps_counts(void)
+{
+    pthread_t workers[COUNTING_THREADS];
+    int started = 0;
+    for (; started < COUNTING_THREADS; started++)
+        if (pthread_create(&workers[started], NULL, counting_worker, NULL) != 0)
+            break;
+    CHECK(started == COUNTING_THREADS);
+
+    for (int i = 0; i < started; i++)
+        CHECK(pthread_join(workers[i], NULL) == 0);
+    CHECK(counter == (long)started * COUNTS_EACH);
+}
+
+static pthread_mutex_t mailbox_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t mailbox_changed = PTHREAD_COND_INITIALIZER;
+static int mailbox; // 0 while empty
+
+static void *receiving_worker(void *argument)
+{
+    long sum = 0;
+    for (int received = 0; received < HANDED_OVER; received++)
+    {
+        pthread_mutex_lock(&mailbox_lock);
+        while (mailbox == 0)
+            pthread_cond_wait(&mailbox_changed, &mailbox_lock);
+        sum += mailbox;
+        mailbox = 0;
+        pthread_cond_broadcast(&mailbox_changed);
+        pthread_mutex_unlock(&mailbox_lock);
+    }
+    *(long *)argument = sum;
+    return NULL;
+}
+
+static void condition_hands_over(void)
+{
+    long sum = 0;
+    pthread_t receiver;
+    CHECK(pthread_create(&receiver, NULL, receiving_worker, &sum) == 0);
+
+    for (int value = 1; value <= HANDED_OVER; value++)
+    {
+        pthread_mutex_lock(&mailbox_lock);
+        while (mailbox != 0)
+            pthread_cond_wait(&mailbox_changed, &mailbox_lock);
+        mailbox = value;
+        pthread_cond_broadcast(&mailbox_changed);
+        pthread_mutex_unlock(&mailbox_lock);
+    }
+
+    CHECK(pthread_join(receiver, NULL) == 0);
+    CHECK(sum == HANDED_OVER * (HANDED_OVER + 1) / 2);
+}
+
+static void *signalled_worker(void *argument)
+{
+    int before = *(int *)argument;
+
+    // A system call each round: the signal is taken on the way back from one
+    while (handled == before)
+        sched_yield();
+
+    // This thread's mask alone; main checks its own after the join
+    sigset_t second;
+    sigemptyset(&second);
+    sigaddset(&second, SIGUSR2);
+    pthread_sigmask(SIG_BLOCK, &second, NULL);
+
+    return (void *)test_syscall(SYS_GETTID, 0, 0, 0);
+}
+
+static void pthread_kill_reaches_one_thread(void)
+{
+    struct sigaction action = {0};
+    action.sa_handler = on_signal;
+    sigemptyset(&action.sa_mask);
+    CHECK(sigaction(SIGUSR1, &action, NULL) == 0);
+
+    // To main: mlibc asked the kernel for main's tid (FutexTid). Without it mlibc says 1,
+    // a kernel thread's id, and the call fails with ESRCH
+    int before = handled;
+    CHECK(pthread_kill(pthread_self(), SIGUSR1) == 0);
+    CHECK(handled == before + 1);
+    CHECK(handled_by == test_syscall(SYS_GETTID, 0, 0, 0));
+
+    // To a worker, maybe before it first ran: it takes it then
+    before = handled;
+    pthread_t worker;
+    CHECK(pthread_create(&worker, NULL, signalled_worker, &before) == 0);
+    CHECK(pthread_kill(worker, SIGUSR1) == 0);
+    void *worker_tid = NULL;
+    CHECK(pthread_join(worker, &worker_tid) == 0);
+    CHECK(handled == before + 1);
+    CHECK(handled_by == (long)worker_tid);
+
+    sigset_t now;
+    CHECK(pthread_sigmask(SIG_BLOCK, NULL, &now) == 0);
+    CHECK(sigismember(&now, SIGUSR2) == 0);
+
+    action.sa_handler = SIG_DFL;
+    CHECK(sigaction(SIGUSR1, &action, NULL) == 0);
+}
+
+// Deep enough to pass any stack we give it; the addition after the call keeps it a real call
+static __attribute__((noinline)) int dig(int depth)
+{
+    volatile char frame[1024];
+    frame[0] = (char)depth;
+    if (depth == 1 << 20)
+        return 0;
+    return dig(depth + 1) + frame[0];
+}
+
+static void *overflowing_worker(void *argument)
+{
+    (void)argument;
+    return (void *)(long)dig(0);
+}
+
+static void guard_page_stops_overflow(void)
+{
+    pid_t pid = fork();
+    if (pid == 0)
+    {
+        pthread_attr_t attributes;
+        pthread_t worker;
+        if (pthread_attr_init(&attributes) != 0 ||
+            pthread_attr_setstacksize(&attributes, SMALL_STACK) != 0 ||
+            pthread_create(&worker, &attributes, overflowing_worker, NULL) != 0)
+            _exit(SETUP_FAILED);
+        pthread_join(worker, NULL);
+        _exit(0); // not reached: the overflow ends the process
+    }
+
+    int status = status_of(pid);
+    CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV);
+}
+
+static void *late_worker(void *argument)
+{
+    struct timespec pause = {0, WORKER_SLEEP_MS * 1000000L};
+    nanosleep(&pause, NULL);
+
+    char byte = 'x';
+    write((int)(long)argument, &byte, 1);
+    return NULL;
+}
+
+static void main_may_end_first(void)
+{
+    int ends[2];
+    CHECK(pipe(ends) == 0);
+
+    pid_t pid = fork();
+    if (pid == 0)
+    {
+        close(ends[0]);
+        pthread_t worker;
+        if (pthread_create(&worker, NULL, late_worker, (void *)(long)ends[1]) != 0)
+            _exit(SETUP_FAILED);
+        pthread_exit(NULL);
+    }
+    close(ends[1]);
+
+    // The worker wrote after main had left
+    char byte = 0;
+    CHECK(read(ends[0], &byte, 1) == 1 && byte == 'x');
+    close(ends[0]);
+
+    int status = status_of(pid);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 // ---- gettid ----
 
 static long thread_id(void)
@@ -588,6 +837,12 @@ int main(int argc, char **argv)
     exec_ends_other_threads();
     signals_reach_one_thread();
     stop_stops_every_thread();
+    create_and_join();
+    mutex_keeps_counts();
+    condition_hands_over();
+    pthread_kill_reaches_one_thread();
+    guard_page_stops_overflow();
+    main_may_end_first();
 
     return test_status();
 }
